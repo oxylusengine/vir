@@ -99,6 +99,85 @@ struct Printer {
     );
   }
 
+  auto rect(this const Printer&, const Rect2D& rect) -> std::string {
+    switch (rect.kind) {
+      case Rect2D::Kind::Framebuffer: return "framebuffer";
+      case Rect2D::Kind::Absolute:
+        return fmt::format(
+          "{},{} {}x{}",
+          rect.absolute.offset.x,
+          rect.absolute.offset.y,
+          rect.absolute.extent.width,
+          rect.absolute.extent.height
+        );
+      case Rect2D::Kind::Relative: return fmt::format("relative {},{} {}x{}", rect.x, rect.y, rect.width, rect.height);
+    }
+
+    return {};
+  }
+
+  auto state(this const Printer& self, const StateChange& change) -> std::string {
+    return std::visit(
+      [&](const auto& node) -> std::string {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, state::PrimitiveTopology>) {
+          return fmt::format("topology {}", static_cast<i32>(node.topology));
+        } else if constexpr (std::is_same_v<T, state::Rasterization>) {
+          const auto& raster = node.rasterization;
+          return fmt::format(
+            "rasterization polygon={} cull={:#x} front={} depth_clamp={} discard={} depth_bias={} conservative={}",
+            static_cast<i32>(raster.polygon_mode),
+            raster.cull_mode,
+            static_cast<i32>(raster.front_face),
+            raster.is_depth_clamp_enabled,
+            raster.is_rasterizer_discard_enabled,
+            raster.is_depth_bias_enabled,
+            raster.is_conservative
+          );
+        } else if constexpr (std::is_same_v<T, state::Dynamic>) {
+          return fmt::format("dynamic {:#x}", std::to_underlying(node.flags));
+        } else if constexpr (std::is_same_v<T, state::SetViewport>) {
+          return fmt::format(
+            "viewport {} {} depth={}..{}",
+            node.index,
+            self.rect(node.viewport.rect),
+            node.viewport.min_depth,
+            node.viewport.max_depth
+          );
+        } else if constexpr (std::is_same_v<T, state::SetScissor>) {
+          return fmt::format("scissor {} {}", node.index, self.rect(node.rect));
+        } else if constexpr (std::is_same_v<T, state::ColorBlend>) {
+          return fmt::format(
+            "blend {} enabled={} write_mask={:#x}",
+            node.index.has_value() ? fmt::format("{}", *node.index) : std::string("all"),
+            node.blend.is_blend_enabled,
+            node.blend.color_write_mask
+          );
+        } else if constexpr (std::is_same_v<T, state::Depth>) {
+          return fmt::format(
+            "depth test={} write={} compare={}",
+            node.depth.is_test_enabled,
+            node.depth.is_write_enabled,
+            static_cast<i32>(node.depth.compare_op)
+          );
+        } else if constexpr (std::is_same_v<T, state::Stencil>) {
+          return fmt::format("stencil test={}", node.stencil.is_test_enabled);
+        } else if constexpr (std::is_same_v<T, state::PatchControlPoints>) {
+          return fmt::format("patch_control_points {}", node.count);
+        } else if constexpr (std::is_same_v<T, state::Push>) {
+          return fmt::format("push offset={} bytes={}", node.offset, node.data.size());
+        } else if constexpr (std::is_same_v<T, state::PushFrom>) {
+          return fmt::format("push offset={} size={} from {}", node.offset, node.size, self.operand(node.source));
+        } else if constexpr (std::is_same_v<T, state::PushAddress>) {
+          return fmt::format("push offset={} address {}", node.offset, self.operand(node.buffer));
+        } else if constexpr (std::is_same_v<T, state::SpecializationConstant>) {
+          return fmt::format("spec {} = {}", node.id, node.value.to_string());
+        }
+      },
+      change
+    );
+  }
+
   auto line(this const Printer& self, const Instr& instruction) -> std::string {
     const auto op = [&](ValueID id) {
       return self.operand(id);
@@ -232,7 +311,7 @@ struct Printer {
         } else if constexpr (std::is_same_v<T, ir::BindPipeline>) {
           return fmt::format("bind_pipeline #{}", std::to_underlying(node.pipeline));
         } else if constexpr (std::is_same_v<T, ir::SetState>) {
-          return "set_state";
+          return fmt::format("set_state {} {}", op(node.pass), self.state(node.change));
         } else if constexpr (std::is_same_v<T, ir::BindVertexBuffers>) {
           return fmt::format("bind_vertex_buffers {}", op(node.buffers));
         } else if constexpr (std::is_same_v<T, ir::BindIndexBuffer>) {
