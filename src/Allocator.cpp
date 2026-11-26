@@ -47,6 +47,12 @@ auto allocation_alignment(const BufferInfo& info, const VkPhysicalDeviceLimits& 
   return std::lcm(minimum, info.alignment);
 }
 
+auto grown_block_size(u64 largest, u64 size, u64 min, u64 max) -> u64 {
+  const auto doubled = largest > ~0_u64 / 2 ? ~0_u64 : largest * 2;
+  const auto fitted = size > (1_u64 << 63) ? ~0_u64 : std::bit_ceil(size);
+  return std::clamp(std::max(doubled, fitted), min, max);
+}
+
 static auto mapped_buffer_range(const Buffer& buffer, u64 offset, u64 size) -> option<std::pair<u64, u64>> {
   if (buffer.mapped == nullptr || offset > buffer.size) {
     return nullopt;
@@ -339,6 +345,14 @@ auto PersistentAllocator::allocate_raw_buffer(this PersistentAllocator& self, co
     return std::unexpected(result);
   }
 
+  auto preferred_type = 0_u32;
+  if (
+    vmaFindMemoryTypeIndexForBufferInfo(self.context->memory, &create_info, &allocation_info, &preferred_type) ==
+    VK_SUCCESS
+  ) {
+    self.warn_heap_fallback(preferred_type, allocated.memoryType, info.name);
+  }
+
   auto device_address = VkDeviceAddress{0};
   if (info.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
     const auto address_info = VkBufferDeviceAddressInfo{
@@ -363,6 +377,25 @@ auto PersistentAllocator::allocate_raw_buffer(this PersistentAllocator& self, co
     .mapped = static_cast<u8*>(allocated.pMappedData),
     .allocation_id = 0,
   };
+}
+
+// vma already retries other memory types when a heap runs out, this only reports that it happened
+auto PersistentAllocator::warn_heap_fallback(
+  this PersistentAllocator& self,
+  u32 preferred_type,
+  u32 allocated_type,
+  std::string_view name
+) -> void {
+  const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+  vmaGetMemoryProperties(self.context->memory, &properties);
+  const auto full_heap = properties->memoryTypes[preferred_type].heapIndex;
+  const auto heap = properties->memoryTypes[allocated_type].heapIndex;
+  if (heap == full_heap || (self.warned_full_heaps & (1_u32 << full_heap)) != 0) {
+    return;
+  }
+
+  self.warned_full_heaps |= 1_u32 << full_heap;
+  VIR_LOG_WARN("memory heap {} is full, falling back to heap {} for '{}'", full_heap, heap, name);
 }
 
 auto PersistentAllocator::deallocate_raw_buffer(this PersistentAllocator& self, const Buffer& buffer) -> void {
@@ -499,9 +532,10 @@ auto PersistentAllocator::allocate_image(this PersistentAllocator& self, const I
   const auto allocation_info = vma_create_info(info.location);
   VkImage handle = VK_NULL_HANDLE;
   VmaAllocation allocation = nullptr;
+  auto allocated = VmaAllocationInfo{};
   if (
     const auto
-      result = vmaCreateImage(self.context->memory, &create_info, &allocation_info, &handle, &allocation, nullptr);
+      result = vmaCreateImage(self.context->memory, &create_info, &allocation_info, &handle, &allocation, &allocated);
     result != VK_SUCCESS
   ) {
     VIR_LOG_ERROR("failed to allocate image {} ({})", info.name, std::to_underlying(result));
@@ -514,6 +548,14 @@ auto PersistentAllocator::allocate_image(this PersistentAllocator& self, const I
   }
 
   auto lock = std::unique_lock(self.mutex);
+  auto preferred_type = 0_u32;
+  if (
+    vmaFindMemoryTypeIndexForImageInfo(self.context->memory, &create_info, &allocation_info, &preferred_type) ==
+    VK_SUCCESS
+  ) {
+    self.warn_heap_fallback(preferred_type, allocated.memoryType, info.name);
+  }
+
   self.images.emplace(handle, allocation);
   auto image = Image::from_info(handle, info);
   image.usage = info.usage;
@@ -824,7 +866,18 @@ auto FrameAllocator::allocate_buffer(this FrameAllocator& self, const BufferInfo
     return *segment.backing.slice(*offset, info.size, id);
   }
 
-  const auto size = align_up_checked(std::max(info.size, FRAME_BLOCK_SIZE), FRAME_BLOCK_SIZE);
+  auto size = option<u64>{};
+  if (info.size > MAX_SEGMENT_SIZE) {
+    size = align_up_checked(info.size, MAX_SEGMENT_SIZE);
+  } else {
+    auto largest = 0_u64;
+    for (const auto& segment : key_segments) {
+      largest = std::max(largest, segment.backing.size);
+    }
+
+    size = grown_block_size(largest, info.size, MIN_SEGMENT_SIZE, MAX_SEGMENT_SIZE);
+  }
+
   if (!size.has_value()) {
     return std::unexpected(VK_ERROR_OUT_OF_DEVICE_MEMORY);
   }

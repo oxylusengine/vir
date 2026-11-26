@@ -3,6 +3,7 @@
 #include <ankerl/unordered_dense.h>
 #include <expected>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -15,6 +16,7 @@ typedef struct VmaAllocation_T* VmaAllocation;
 namespace vir {
 auto align_up_checked(u64 value, u64 alignment) -> option<u64>;
 auto allocation_alignment(const BufferInfo& info, const VkPhysicalDeviceLimits& limits) -> option<u64>;
+auto grown_block_size(u64 largest, u64 size, u64 min, u64 max) -> u64;
 
 struct CommandPoolKey {
   std::thread::id thread = {};
@@ -50,6 +52,7 @@ struct PersistentAllocator {
   // guards every map below, the allocator is shared by every thread that records
   std::mutex mutex = {};
   u64 next_allocation_id = 1;
+  u32 warned_full_heaps = 0;
   ankerl::unordered_dense::map<u64, Buffer> buffer_allocations = {};
   ankerl::unordered_dense::map<VkBuffer, VmaAllocation> raw_buffers = {};
   ankerl::unordered_dense::map<VkImage, VmaAllocation> images = {};
@@ -97,6 +100,8 @@ struct PersistentAllocator {
   auto deallocate_image(this PersistentAllocator& self, const Image& image) -> void;
 
   auto allocate_raw_buffer(this PersistentAllocator& self, const BufferInfo& info) -> std::expected<Buffer, VkResult>;
+  auto warn_heap_fallback(this PersistentAllocator& self, u32 preferred_type, u32 allocated_type, std::string_view name)
+    -> void;
   auto deallocate_raw_buffer(this PersistentAllocator& self, const Buffer& buffer) -> void;
 };
 
@@ -161,7 +166,8 @@ struct FrameImageCache {
 };
 
 struct FrameAllocator {
-  static constexpr u64 FRAME_BLOCK_SIZE = 4_u64 * 1024 * 1024;
+  static constexpr u64 MIN_SEGMENT_SIZE = 256_u64 * 1024;
+  static constexpr u64 MAX_SEGMENT_SIZE = 16_u64 * 1024 * 1024;
   // folded into every frame buffer's usage, so one segment serves most of the requests
   static constexpr VkBufferUsageFlags COMMON_USAGE = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT |
