@@ -1697,7 +1697,7 @@ TEST(RenderGraphExecution, BoundAliasesSplitOnlyWhenTheirActualRangesOverlap) {
   }
 }
 
-TEST(RenderGraphExecution, ImageRunsEndAtAnyOtherInstructionAndAtProgramEnd) {
+TEST(RenderGraphExecution, BarrierRunsEndAtAnyOtherInstructionAndAtProgramEnd) {
   for (const auto boundary : {0_u32, 1_u32, 2_u32, 3_u32}) {
     SCOPED_TRACE(boundary);
     auto device = GraphDevice{};
@@ -1737,7 +1737,7 @@ TEST(RenderGraphExecution, ImageRunsEndAtAnyOtherInstructionAndAtProgramEnd) {
     EXPECT_EQ(
       device.capture.dependency_calls,
       boundary == 0   ? (std::vector<std::pair<u32, u32>>{{0, 2}})
-      : boundary == 1 ? (std::vector<std::pair<u32, u32>>{{0, 1}, {1, 0}, {0, 1}})
+      : boundary == 1 ? (std::vector<std::pair<u32, u32>>{{1, 2}})
                       : (std::vector<std::pair<u32, u32>>{{0, 1}, {0, 1}})
     );
   }
@@ -1834,6 +1834,63 @@ TEST(RenderGraphExecution, ImageRunFlushesBeforeReturnAndSkipsUnreachableBarrier
   const auto program = unoptimized_program(std::move(module));
   ASSERT_TRUE(device.graph.execute(program, device.frame).has_value());
   EXPECT_EQ(device.capture.dependency_calls, (std::vector<std::pair<u32, u32>>{{0, 1}}));
+}
+
+TEST(RenderGraphExecution, OverlappingTransitionsCarryTheMemoryBarrierInTheFirstCall) {
+  auto device = GraphDevice{};
+  auto module = Module{};
+  const auto image = module.import_attachment(test_image(10), Access::CopyRead);
+  const auto src = module.lower_access(Access::CopyRead);
+  const auto written = module.lower_access(Access::ComputeWrite);
+  const auto sampled = module.lower_access(Access::ComputeSampled);
+  module.emit(ir::MemoryBarrier{.src_access = written, .dst_access = sampled});
+  module.emit(
+    ir::ImageBarrier{
+      .src_access = src,
+      .dst_access = written,
+      .old_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .new_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .value = image,
+      .range = Subresource::mip(0),
+    }
+  );
+  module.emit(
+    ir::ImageBarrier{
+      .src_access = written,
+      .dst_access = sampled,
+      .old_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .new_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .value = image,
+      .range = Subresource::mip(0),
+    }
+  );
+  const auto program = unoptimized_program(std::move(module));
+  ASSERT_TRUE(device.graph.execute(program, device.frame).has_value());
+  EXPECT_EQ(device.capture.dependency_calls, (std::vector<std::pair<u32, u32>>{{1, 1}, {0, 1}}));
+}
+
+TEST(RenderGraphExecution, BarriersAfterReadsOnlyOrderExecution) {
+  const auto memory = CommandBuffer::memory_barrier_info(
+    Access::ComputeRead | Access::IndirectRead,
+    Access::ComputeWrite
+  );
+  EXPECT_EQ(memory.srcAccessMask, VK_ACCESS_2_NONE);
+  EXPECT_EQ(memory.srcStageMask, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+  EXPECT_EQ(memory.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+  const auto image = CommandBuffer::image_barrier_info(
+    VK_NULL_HANDLE,
+    Access::FragmentSampled,
+    Access::ColorWrite,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    {}
+  );
+  EXPECT_EQ(image.srcAccessMask, VK_ACCESS_2_NONE);
+  EXPECT_EQ(image.srcStageMask, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+
+  const auto written = CommandBuffer::memory_barrier_info(Access::ComputeRW, Access::ComputeRead);
+  EXPECT_EQ(written.srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 }
 
 } // namespace vir::tests

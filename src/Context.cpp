@@ -8,12 +8,13 @@
 #include "vir/Log.hpp"
 
 namespace vir {
+// reads leave nothing to make available, so a barrier after one only orders execution
 auto CommandBuffer::memory_barrier_info(Access src, Access dst) -> VkMemoryBarrier2 {
   return {
     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
     .pNext = nullptr,
     .srcStageMask = to_stage_flags(src),
-    .srcAccessMask = to_access_flags(src),
+    .srcAccessMask = to_access_flags(src & Access::Writes),
     .dstStageMask = to_stage_flags(dst),
     .dstAccessMask = to_access_flags(dst),
   };
@@ -31,7 +32,7 @@ auto CommandBuffer::image_barrier_info(
     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
     .pNext = nullptr,
     .srcStageMask = to_stage_flags(src),
-    .srcAccessMask = to_access_flags(src),
+    .srcAccessMask = to_access_flags(src & Access::Writes),
     .dstStageMask = to_stage_flags(dst),
     .dstAccessMask = to_access_flags(dst),
     .oldLayout = old_layout,

@@ -771,8 +771,16 @@ struct Module {
   auto topo_sort(this const Module& self, std::span<const ValueID> roots) -> std::vector<Instr>;
   auto layout_blocks(this const Module& self, std::vector<Instr> nodes, u32& next_id) -> std::vector<Instr>;
   auto infer(this const Module& self, std::vector<Instr> nodes) -> std::vector<Instr>;
-  auto sync(this const Module& self, std::vector<Instr> nodes, u32& next_id) -> std::vector<Instr>;
+  auto sync(
+    this const Module& self,
+    std::vector<Instr> nodes,
+    u32& next_id,
+    const ankerl::unordered_dense::map<ValueID, u32>& batches
+  ) -> std::vector<Instr>;
   auto fold_clears(this const Module& self, std::vector<Instr> nodes) -> std::vector<Instr>;
+  auto schedule_passes(
+    this const Module& self, std::vector<Instr> nodes, ankerl::unordered_dense::map<ValueID, u32>& batches
+  ) -> std::vector<Instr>;
   auto schedule_barriers(this const Module& self, std::vector<Instr> nodes) -> std::vector<Instr>;
   auto infer_usage(this const Module& self, std::vector<Instr>& nodes) -> void;
 };
@@ -792,6 +800,7 @@ auto resolve_descriptors(std::vector<Instr> nodes, const PipelineBindings& pipel
 auto simplify_cfg(std::vector<Instr> nodes) -> std::vector<Instr>;
 auto fold_barriers(std::vector<Instr> nodes, u32& next_id) -> std::vector<Instr>;
 auto normalize_barriers(std::vector<Instr> nodes) -> std::vector<Instr>;
+auto is_global(const IR& ir) -> bool;
 auto globals_first(std::vector<Instr> nodes) -> std::vector<Instr>;
 auto analyze_descriptors(const Program& program, const PipelineBindings& pipelines) -> std::expected<void, VkResult>;
 auto dump(std::span<const Instr> instructions, std::span<const ValueID> bound, bool is_highlighted) -> std::string;

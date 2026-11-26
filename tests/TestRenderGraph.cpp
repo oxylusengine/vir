@@ -186,7 +186,7 @@ TEST(RenderGraphModule, AnImportedImageWaitsOnTheAccessItsOwnerLeftItIn) {
   EXPECT_EQ(barriers[0].old_layout, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
-TEST(RenderGraphModule, AReadFromANewStageAtTheSameLayoutStillWaits) {
+TEST(RenderGraphModule, AReadFromANewStageAtTheSameLayoutWidensTheBarrierBeforeTheFirstRead) {
   auto module = Module{};
   const auto target = module.transient_image(transient_info());
   const auto other = module.transient_image(transient_info());
@@ -207,13 +207,21 @@ TEST(RenderGraphModule, AReadFromANewStageAtTheSameLayoutStillWaits) {
 
   const auto compiled = compile(module, end);
   const auto barriers = image_barriers(module, compiled);
-  const auto widening = std::ranges::find_if(barriers, [&](const Barrier& barrier) {
-    return barrier.resource == target && barrier.dst == Access::ComputeSampled;
+  auto into_reads = std::vector<Barrier>{};
+  std::ranges::copy_if(barriers, std::back_inserter(into_reads), [&](const Barrier& barrier) {
+    return barrier.resource == target && barrier.old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   });
-  ASSERT_NE(widening, barriers.end()) << compiled.dump();
-  EXPECT_EQ(widening->src, Access::FragmentSampled);
-  EXPECT_EQ(widening->old_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-  EXPECT_EQ(widening->new_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  ASSERT_EQ(into_reads.size(), 1u) << compiled.dump();
+  EXPECT_EQ(into_reads[0].src, Access::ColorRW);
+  EXPECT_EQ(into_reads[0].dst, Access::FragmentSampled | Access::ComputeSampled);
+  EXPECT_EQ(into_reads[0].new_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(
+    std::ranges::count_if(
+      barriers,
+      [&](const Barrier& barrier) { return barrier.resource == target && barrier.src == Access::FragmentSampled; }
+    ),
+    0
+  ) << compiled.dump();
 }
 
 TEST(RenderGraphModule, ASecondReadAtTheSameLayoutDoesNotRepeatTheBarrier) {

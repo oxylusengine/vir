@@ -680,4 +680,94 @@ TEST(RenderGraphModulePort, NestedSelectionsKeepEveryBranchAndPhiLabelResolvable
   }
 }
 
+TEST(RenderGraphModulePort, BufferReadsAfterAWriteShareOneBarrierAndTheNextWriteWaitsOnAll) {
+  auto module = Module{};
+  const auto target = module.transient_image(untyped_info());
+  const auto buffer = module.transient_buffer({.size = 256});
+  const auto written = module.begin_compute({{buffer, Access::ComputeWrite}})
+                         .bind_compute_pipeline(pipeline(0))
+                         .dispatch(1_u32, 1_u32, 1_u32)
+                         .end_compute()[0];
+  const auto read = module.begin_compute({{written, Access::ComputeRead}})
+                      .bind_compute_pipeline(pipeline(0))
+                      .dispatch(1_u32, 1_u32, 1_u32)
+                      .end_compute()[0];
+  const auto indirect = module.begin_compute({{target, Access::ComputeWrite}, {read, Access::IndirectRead}})
+                          .bind_compute_pipeline(pipeline(0))
+                          .dispatch_indirect(read)
+                          .end_compute()[1];
+  const auto end = module.begin_compute({{indirect, Access::ComputeWrite}})
+                     .bind_compute_pipeline(pipeline(0))
+                     .dispatch(1_u32, 1_u32, 1_u32)
+                     .end_compute()[0];
+  const auto compiled = compile(module, end);
+  EXPECT_EQ(
+    memory_barriers(module, compiled),
+    (std::vector<std::pair<Access, Access>>{
+      {Access::ComputeWrite, Access::ComputeRead | Access::IndirectRead},
+      {Access::ComputeRead | Access::IndirectRead, Access::ComputeWrite},
+    })
+  ) << compiled.dump();
+}
+
+TEST(RenderGraphModulePort, AnIndirectBufferIsSynchronizedBeforeItsPassOpens) {
+  for (const auto is_declared : {false, true}) {
+    SCOPED_TRACE(is_declared);
+    auto module = Module{};
+    const auto target = module.transient_image(transient_info());
+    const auto commands = module.transient_buffer({.size = 256});
+    const auto written = module.begin_compute({{commands, Access::ComputeWrite}})
+                           .bind_compute_pipeline(pipeline(0))
+                           .dispatch(1_u32, 1_u32, 1_u32)
+                           .end_compute()[0];
+    auto declared = std::vector<ResourceAccess>{{target, Access::ColorRW}};
+    if (is_declared) {
+      declared.push_back({written, Access::FragmentRead});
+    }
+
+    const auto end = module.begin_rendering(declared)
+                       .bind_graphics_pipeline(pipeline(1))
+                       .draw_indirect(written, 1_u32)
+                       .end_rendering_values()[0];
+    const auto compiled = compile(module, end);
+    const auto begin = position_of<ir::BeginRendering>(compiled);
+    for (usize index = begin; index < compiled.instructions.size(); index++) {
+      EXPECT_FALSE(is_barrier(compiled.instructions[index].ir)) << compiled.dump();
+    }
+
+    const auto expected = is_declared ? Access::FragmentRead | Access::IndirectRead : Access::IndirectRead;
+    EXPECT_EQ(
+      memory_barriers(module, compiled),
+      (std::vector<std::pair<Access, Access>>{{Access::ComputeWrite, expected}})
+    ) << compiled.dump();
+  }
+}
+
+TEST(RenderGraphModulePort, ReadsNeedingAnotherLayoutStillTransition) {
+  auto module = Module{};
+  const auto image = module.transient_image(untyped_info());
+  const auto other = module.transient_image(untyped_info());
+  const auto written = module.begin_compute({{image, Access::ComputeWrite}})
+                         .bind_compute_pipeline(pipeline(0))
+                         .dispatch(1_u32, 1_u32, 1_u32)
+                         .end_compute()[0];
+  const auto sampled = module.begin_compute({{written, Access::ComputeSampled}, {other, Access::ComputeWrite}})
+                         .bind_compute_pipeline(pipeline(0))
+                         .dispatch(1_u32, 1_u32, 1_u32)
+                         .end_compute();
+  const auto end = module.blit(sampled[0], sampled[1]);
+  const auto compiled = compile(module, end);
+  const auto barriers = image_barriers(module, compiled);
+  auto reads = std::vector<Barrier>{};
+  std::ranges::copy_if(barriers, std::back_inserter(reads), [&](const Barrier& barrier) {
+    return barrier.resource == image && barrier.old_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+  });
+  ASSERT_EQ(reads.size(), 2u) << compiled.dump();
+  EXPECT_EQ(reads[0].dst, Access::ComputeSampled);
+  EXPECT_EQ(reads[0].new_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(reads[1].src, Access::ComputeSampled);
+  EXPECT_EQ(reads[1].dst, Access::BlitRead);
+  EXPECT_EQ(reads[1].new_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+}
+
 } // namespace vir::tests

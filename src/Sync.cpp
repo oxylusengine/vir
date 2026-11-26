@@ -9,8 +9,13 @@ struct ImageState {
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   ValueID last_access = ValueID::Invalid;
   Access access = Access::Empty;
+  // the barrier that moved a read-only state here, later reads in its block widen it instead of
+  // waiting again
+  ValueID opened_by = ValueID::Invalid;
 
-  auto operator==(const ImageState&) const -> bool = default;
+  auto is_same(this const ImageState& self, const ImageState& other) -> bool {
+    return self.layout == other.layout && self.last_access == other.last_access && self.access == other.access;
+  }
 };
 
 // the states the parts of one image are in, as rectangles of mips and layers that never overlap
@@ -24,6 +29,7 @@ using ImageStates = ankerl::unordered_dense::map<ValueID, std::vector<ImageSegme
 struct BufferState {
   ValueID last_access = ValueID::Invalid;
   Access access = Access::Empty;
+  ValueID opened_by = ValueID::Invalid;
 };
 
 using BufferStates = ankerl::unordered_dense::map<ValueID, BufferState>;
@@ -76,7 +82,7 @@ static auto coalesce(std::vector<ImageSegment>& segments) -> void {
       for (usize j = i + 1; j < segments.size() && !is_merged; j++) {
         auto& a = segments[i].range;
         const auto& b = segments[j].range;
-        if (segments[i].state != segments[j].state) {
+        if (!segments[i].state.is_same(segments[j].state)) {
           continue;
         }
 
@@ -92,6 +98,10 @@ static auto coalesce(std::vector<ImageSegment>& segments) -> void {
           a = make_range(a.base_level, a.level_end(), b.base_layer, a.layer_end());
         } else {
           continue;
+        }
+
+        if (segments[i].state.opened_by != segments[j].state.opened_by) {
+          segments[i].state.opened_by = ValueID::Invalid;
         }
 
         segments.erase(segments.begin() + static_cast<std::ptrdiff_t>(j));
@@ -122,7 +132,18 @@ struct SyncState {
   ValueID no_access = ValueID::Invalid;
   ValueID host_write = ValueID::Invalid;
   ankerl::unordered_dense::map<Access, ValueID> read_accesses = {};
-  std::vector<std::pair<Access, Access>> emitted_memory = {};
+  ankerl::unordered_dense::map<ValueID, Access> access_values = {};
+  std::vector<std::tuple<Access, Access, ValueID>> emitted_memory = {};
+  option<usize> insert_at = nullopt;
+
+  auto place(this SyncState& self, Instr instr) -> void {
+    if (self.insert_at.has_value()) {
+      self.result->insert(self.result->begin() + static_cast<std::ptrdiff_t>(*self.insert_at), std::move(instr));
+      *self.insert_at += 1;
+    } else {
+      self.result->push_back(std::move(instr));
+    }
+  }
 
   auto alloc(this SyncState& self) -> ValueID {
     VIR_ASSERT(*self.next_id != ~0_u32, "exhausted valid value ids");
@@ -131,7 +152,8 @@ struct SyncState {
 
   auto emit_access(this SyncState& self, Access access) -> ValueID {
     const auto id = self.alloc();
-    self.result->push_back({.id = id, .ir = ir::Constant::from_access(access)});
+    self.place({.id = id, .ir = ir::Constant::from_access(access)});
+    self.access_values.emplace(id, access);
     return id;
   }
 
@@ -184,9 +206,10 @@ struct SyncState {
     VkImageLayout new_layout,
     ValueID root,
     const Subresource& range
-  ) -> void {
-    self.result->push_back({
-      .id = self.alloc(),
+  ) -> ValueID {
+    const auto id = self.alloc();
+    self.place({
+      .id = id,
       .ir = ir::ImageBarrier{
         .src_access = from.last_access,
         .dst_access = dst_access,
@@ -196,19 +219,60 @@ struct SyncState {
         .range = range,
       },
     });
+    return id;
   }
 
-  auto emit_memory_barrier(this SyncState& self, const BufferState& from, const BufferState& to) -> void {
-    const auto pair = std::pair{from.access, to.access};
-    if (std::ranges::find(self.emitted_memory, pair) != self.emitted_memory.end()) {
+  auto emit_memory_barrier(this SyncState& self, const BufferState& from, const BufferState& to) -> ValueID {
+    for (const auto& [src, dst, id] : self.emitted_memory) {
+      if (src == from.access && dst == to.access) {
+        return id;
+      }
+    }
+
+    const auto id = self.alloc();
+    self.emitted_memory.emplace_back(from.access, to.access, id);
+    self.place({
+      .id = id,
+      .ir = ir::MemoryBarrier{.src_access = from.last_access, .dst_access = to.last_access},
+    });
+    return id;
+  }
+
+  // lets a barrier already in the block also make its writes visible to `access`
+  auto widen(this SyncState& self, ValueID barrier, Access access) -> void {
+    for (auto it = self.result->rbegin(); it != self.result->rend(); ++it) {
+      if (it->id != barrier) {
+        continue;
+      }
+
+      std::visit(
+        [&](auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, ir::ImageBarrier> || std::is_same_v<T, ir::MemoryBarrier>) {
+            const auto held = self.access_values.find(node.dst_access);
+            VIR_ASSERT(held != self.access_values.end(), "a barrier waits on an access sync did not see");
+            node.dst_access = self.read_access(held->second | access);
+          }
+        },
+        it->ir
+      );
       return;
     }
 
-    self.emitted_memory.push_back(pair);
-    self.result->push_back({
-      .id = self.alloc(),
-      .ir = ir::MemoryBarrier{.src_access = from.last_access, .dst_access = to.last_access},
-    });
+    VIR_ASSERT(false, "the barrier to widen is gone");
+  }
+
+  // a barrier in an earlier block does not cover every way into the next one
+  auto forget_openers(this SyncState& self) -> void {
+    for (auto& [root, segments] : self.images) {
+      for (auto& segment : segments) {
+        segment.state.opened_by = ValueID::Invalid;
+      }
+    }
+
+    for (auto& [root, state] : self.buffers) {
+      state.opened_by = ValueID::Invalid;
+    }
   }
 
   // a buffer the host filled is visible to the GPU only after a barrier, and stays visible until
@@ -219,10 +283,31 @@ struct SyncState {
       last = it->second;
     }
 
-    const auto next = BufferState{.last_access = self.access_id(access), .access = access};
+    // reads after reads share the barrier that opened them, a write already waits on every one
+    if (!writes(last.access) && !writes(access) && last.access != Access::None) {
+      const auto merged = last.access | access;
+      if (merged == last.access) {
+        return;
+      }
+
+      auto opened_by = last.opened_by;
+      if (is_valid(opened_by)) {
+        self.widen(opened_by, access);
+      } else {
+        opened_by = self.emit_memory_barrier(last, {.last_access = self.read_access(access), .access = access});
+      }
+
+      self.buffers.insert_or_assign(
+        root,
+        BufferState{.last_access = self.read_access(merged), .access = merged, .opened_by = opened_by}
+      );
+      return;
+    }
+
+    auto next = BufferState{.last_access = self.access_id(access), .access = access};
     if (last.last_access != next.last_access) {
       if (last.access != Access::None) {
-        self.emit_memory_barrier(last, next);
+        next.opened_by = self.emit_memory_barrier(last, next);
       }
 
       self.buffers.insert_or_assign(root, next);
@@ -270,16 +355,24 @@ struct SyncState {
           continue;
         }
 
-        if (state.access != Access::None) {
-          self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
+        auto opened_by = state.opened_by;
+        if (is_valid(opened_by)) {
+          self.widen(opened_by, access);
+        } else if (state.access != Access::None) {
+          opened_by = self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
         }
 
-        state = {.layout = new_layout, .last_access = self.read_access(merged), .access = merged};
+        state = {
+          .layout = new_layout,
+          .last_access = self.read_access(merged),
+          .access = merged,
+          .opened_by = opened_by,
+        };
         continue;
       }
 
-      self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
-      state = {.layout = new_layout, .last_access = access_id, .access = access};
+      const auto opened_by = self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
+      state = {.layout = new_layout, .last_access = access_id, .access = access, .opened_by = opened_by};
     }
 
     coalesce(pieces);
@@ -413,7 +506,12 @@ static auto join_arms(
   return {std::move(join_images), std::move(join_buffers)};
 }
 
-auto Module::sync(this const Module& self, std::vector<Instr> nodes, u32& next_id) -> std::vector<Instr> {
+auto Module::sync(
+  this const Module& self,
+  std::vector<Instr> nodes,
+  u32& next_id,
+  const ankerl::unordered_dense::map<ValueID, u32>& batches
+) -> std::vector<Instr> {
   ZoneScoped;
 
   auto access_values = ankerl::unordered_dense::map<ValueID, Access>{};
@@ -498,6 +596,20 @@ auto Module::sync(this const Module& self, std::vector<Instr> nodes, u32& next_i
       }
     } else if (const auto* index = std::get_if<ir::BindIndexBuffer>(&node.ir)) {
       merge_use(region_buffers[*open_region], index->buffer, Access::IndexRead, false);
+    } else if (const auto* dispatch = std::get_if<ir::Dispatch>(&node.ir)) {
+      if (dispatch->size.kind == ir::DispatchSize::Kind::Indirect) {
+        merge_use(region_buffers[*open_region], dispatch->size.resource, Access::IndirectRead, false);
+      }
+    } else if (const auto* indirect = std::get_if<ir::DrawIndirect>(&node.ir)) {
+      merge_use(region_buffers[*open_region], indirect->buffer, Access::IndirectRead, false);
+      if (const auto counts = indirect->count.count_buffer(); counts.has_value()) {
+        merge_use(region_buffers[*open_region], *counts, Access::IndirectRead, false);
+      }
+    } else if (const auto* mesh = std::get_if<ir::DrawMeshTasksIndirect>(&node.ir)) {
+      merge_use(region_buffers[*open_region], mesh->buffer, Access::IndirectRead, false);
+      if (const auto counts = mesh->count.count_buffer(); counts.has_value()) {
+        merge_use(region_buffers[*open_region], *counts, Access::IndirectRead, false);
+      }
     }
   }
 
@@ -520,14 +632,23 @@ auto Module::sync(this const Module& self, std::vector<Instr> nodes, u32& next_i
 
   auto result = std::vector<Instr>{};
   result.reserve(nodes.size() * 2);
-  auto sync = SyncState{.module = &self, .result = &result, .next_id = &next_id};
+  auto sync = SyncState{.module = &self, .result = &result, .next_id = &next_id, .access_values = access_values};
   sync.no_access = sync.emit_access(Access::None);
 
   auto constructs = std::vector<Construct>{};
+  auto current_batch = option<u32>{};
   for (auto& node : nodes) {
     sync.emitted_memory.clear();
     const auto id = node.id;
     auto& ir_node = node.ir;
+
+    if (std::holds_alternative<ir::Label>(ir_node)) {
+      sync.insert_at = nullopt;
+      current_batch = nullopt;
+    } else if (const auto it = batches.find(id); it != batches.end() && current_batch != it->second) {
+      sync.insert_at = result.size();
+      current_batch = it->second;
+    }
 
     if (const auto* merge = std::get_if<ir::SelectionMerge>(&ir_node)) {
       constructs.push_back({.merge = merge->merge, .entry_images = sync.images, .entry_buffers = sync.buffers});
@@ -690,6 +811,10 @@ auto Module::sync(this const Module& self, std::vector<Instr> nodes, u32& next_i
           sync.transition(element, exported->access, access);
         }
       }
+    }
+
+    if (std::holds_alternative<ir::Label>(ir_node)) {
+      sync.forget_openers();
     }
 
     result.push_back(std::move(node));

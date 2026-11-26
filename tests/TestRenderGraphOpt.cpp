@@ -301,7 +301,7 @@ TEST(RenderGraphOpt, BarriersWithAPassBetweenThemStaySeparate) {
                          .bind_compute_pipeline(pipeline(0))
                          .dispatch(1_u32, 1_u32, 1_u32)
                          .end_compute();
-  const auto read = module.begin_compute({{written[0], Access::ComputeRead}})
+  const auto read = module.begin_compute({{written[0], Access::ComputeWrite}})
                       .bind_compute_pipeline(pipeline(0))
                       .dispatch(1_u32, 1_u32, 1_u32)
                       .end_compute()[0];
@@ -446,6 +446,353 @@ TEST(RenderGraphOpt, MemoryDependenciesPrecedeConsecutiveImageBarriers) {
   EXPECT_TRUE(std::holds_alternative<ir::ImageBarrier>(compiled.instructions[2].ir));
   EXPECT_TRUE(std::holds_alternative<ir::ImageBarrier>(compiled.instructions[3].ir));
   EXPECT_NE(compiled.dump().find("3 barriers"), std::string::npos);
+}
+
+static auto write_pass(Module& module, std::string_view name, ValueID target) -> ValueID {
+  return module.begin_compute({{target, Access::ComputeWrite}})
+    .with_name(name)
+    .bind_compute_pipeline(pipeline(0))
+    .dispatch(1_u32, 1_u32, 1_u32)
+    .end_compute()[0];
+}
+
+static auto chain_pass(Module& module, std::string_view name, ValueID source, ValueID target) -> ValueID {
+  return module.begin_compute({{source, Access::ComputeSampled}, {target, Access::ComputeWrite}})
+    .with_name(name)
+    .bind_compute_pipeline(pipeline(0))
+    .dispatch(1_u32, 1_u32, 1_u32)
+    .end_compute()[1];
+}
+
+struct PassAt {
+  std::string name = {};
+  usize position = 0;
+};
+
+static auto passes_of(const Program& program) -> std::vector<PassAt> {
+  auto passes = std::vector<PassAt>{};
+  for (usize index = 0; index < program.instructions.size(); index++) {
+    const auto& ir = program.instructions[index].ir;
+    auto name = ValueID::Invalid;
+    if (const auto* compute = std::get_if<ir::BeginCompute>(&ir)) {
+      name = compute->name;
+    } else if (const auto* rendering = std::get_if<ir::BeginRendering>(&ir)) {
+      name = rendering->name;
+    } else {
+      continue;
+    }
+
+    auto label = std::string{};
+    for (const auto& instruction : program.instructions) {
+      if (instruction.id == name) {
+        label = std::get<ir::Constant>(instruction.ir).string;
+      }
+    }
+
+    passes.push_back({.name = label, .position = index});
+  }
+
+  return passes;
+}
+
+static auto pass_names(const Program& program) -> std::vector<std::string> {
+  auto names = std::vector<std::string>{};
+  for (const auto& pass : passes_of(program)) {
+    names.push_back(pass.name);
+  }
+
+  return names;
+}
+
+static auto position_of_pass(const Program& program, std::string_view name) -> usize {
+  for (const auto& pass : passes_of(program)) {
+    if (pass.name == name) {
+      return pass.position;
+    }
+  }
+
+  ADD_FAILURE() << "no pass named " << name;
+  return ~0_sz;
+}
+
+struct BarrierRun {
+  usize first = 0;
+  usize last = 0;
+  usize images = 0;
+  usize memories = 0;
+};
+
+static auto barrier_runs(const Program& program) -> std::vector<BarrierRun> {
+  auto runs = std::vector<BarrierRun>{};
+  auto is_open = false;
+  for (usize index = 0; index < program.instructions.size(); index++) {
+    const auto& ir = program.instructions[index].ir;
+    if (!is_barrier(ir)) {
+      is_open = false;
+      continue;
+    }
+
+    if (!is_open) {
+      runs.push_back({.first = index});
+      is_open = true;
+    }
+
+    runs.back().last = index;
+    runs.back().images += std::holds_alternative<ir::ImageBarrier>(ir) ? 1 : 0;
+    runs.back().memories += std::holds_alternative<ir::MemoryBarrier>(ir) ? 1 : 0;
+  }
+
+  return runs;
+}
+
+static auto runs_between(const Program& program, usize lo, usize hi) -> std::vector<BarrierRun> {
+  auto between = std::vector<BarrierRun>{};
+  for (const auto& run : barrier_runs(program)) {
+    if (run.first > lo && run.last < hi) {
+      between.push_back(run);
+    }
+  }
+
+  return between;
+}
+
+TEST(RenderGraphOpt, IndependentChainsGatherTheirBarriersPerBatch) {
+  auto module = Module{};
+  const auto a1 = write_pass(module, "A1", module.transient_image(transient_info()));
+  const auto a2 = chain_pass(module, "A2", a1, module.transient_image(transient_info()));
+  const auto b1 = write_pass(module, "B1", module.transient_image(transient_info()));
+  const auto b2 = chain_pass(module, "B2", b1, module.transient_image(transient_info()));
+  const auto roots = std::array{a2, b2};
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+  const auto names = pass_names(*compiled);
+  ASSERT_EQ(names.size(), 4u) << compiled->dump();
+  EXPECT_TRUE((names[0] == "A1" && names[1] == "B1") || (names[0] == "B1" && names[1] == "A1")) << compiled->dump();
+  EXPECT_TRUE((names[2] == "A2" && names[3] == "B2") || (names[2] == "B2" && names[3] == "A2")) << compiled->dump();
+
+  const auto passes = passes_of(*compiled);
+  EXPECT_TRUE(runs_between(*compiled, passes[0].position, passes[1].position).empty()) << compiled->dump();
+  EXPECT_EQ(runs_between(*compiled, passes[1].position, passes[2].position).size(), 1u) << compiled->dump();
+  EXPECT_TRUE(runs_between(*compiled, passes[2].position, passes[3].position).empty()) << compiled->dump();
+}
+
+TEST(RenderGraphOpt, ThreeIndependentChainsInterleaveByBatch) {
+  auto module = Module{};
+  auto roots = std::vector<ValueID>{};
+  for (u32 chain = 0; chain < 3; chain++) {
+    const auto name = [&](u32 step) {
+      return "C" + std::to_string(chain) + "P" + std::to_string(step);
+    };
+    auto current = write_pass(module, name(0), module.transient_image(transient_info()));
+    current = chain_pass(module, name(1), current, module.transient_image(transient_info()));
+    current = chain_pass(module, name(2), current, module.transient_image(transient_info()));
+    roots.push_back(current);
+  }
+
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+  const auto names = pass_names(*compiled);
+  ASSERT_EQ(names.size(), 9u) << compiled->dump();
+  for (usize index = 0; index < names.size(); index++) {
+    EXPECT_EQ(names[index].back(), static_cast<char>('0' + index / 3)) << compiled->dump();
+  }
+
+  const auto passes = passes_of(*compiled);
+  const auto after_first_batch = runs_between(*compiled, passes[0].position, passes[8].position);
+  EXPECT_EQ(after_first_batch.size(), 2u) << compiled->dump();
+  EXPECT_EQ(runs_between(*compiled, passes[0].position, passes[2].position).size(), 0u) << compiled->dump();
+}
+
+TEST(RenderGraphOpt, AWriteStaysBehindThePassThatReadTheImage) {
+  for (const auto write_access : {Access::ComputeWrite, Access::ColorWrite}) {
+    auto module = Module{};
+    const auto image = write_pass(module, "init", module.transient_image(transient_info()));
+    const auto read = module.begin_compute({{image, Access::ComputeSampled}})
+                        .with_name("R")
+                        .bind_compute_pipeline(pipeline(0))
+                        .dispatch(1_u32, 1_u32, 1_u32)
+                        .end_compute()[0];
+    const auto unrelated = write_pass(module, "other", module.transient_image(transient_info()));
+    const auto written = write_access == Access::ComputeWrite ? write_pass(module, "W", read)
+                                                              : module.begin_rendering({{read, Access::ColorWrite}})
+                                                                  .with_name("W")
+                                                                  .bind_graphics_pipeline(pipeline(0))
+                                                                  .draw(3_u32, 1_u32)
+                                                                  .end_rendering()[0];
+    const auto roots = std::array{written, unrelated};
+    const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+    ASSERT_TRUE(compiled.has_value());
+    const auto read_at = position_of_pass(*compiled, "R");
+    const auto write_at = position_of_pass(*compiled, "W");
+    EXPECT_LT(read_at, write_at) << compiled->dump();
+    EXPECT_FALSE(runs_between(*compiled, read_at, write_at).empty()) << compiled->dump();
+  }
+}
+
+TEST(RenderGraphOpt, SameLayoutReadersShareOneBatchAndOneBarrier) {
+  auto module = Module{};
+  const auto image = write_pass(module, "init", module.transient_image(transient_info()));
+  const auto first = module
+                       .begin_compute(
+                         {{image, Access::ComputeSampled},
+                          {module.transient_image(transient_info()), Access::ComputeWrite}}
+                       )
+                       .with_name("R1")
+                       .bind_compute_pipeline(pipeline(0))
+                       .dispatch(1_u32, 1_u32, 1_u32)
+                       .end_compute()[1];
+  const auto copied = module.blit(image, module.transient_image(transient_info()));
+  const auto second = module
+                        .begin_compute(
+                          {{image, Access::FragmentSampled},
+                           {module.transient_image(transient_info()), Access::ComputeWrite}}
+                        )
+                        .with_name("R2")
+                        .bind_compute_pipeline(pipeline(0))
+                        .dispatch(1_u32, 1_u32, 1_u32)
+                        .end_compute()[1];
+  const auto roots = std::array{first, second, copied};
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+
+  const auto first_at = position_of_pass(*compiled, "R1");
+  const auto second_at = position_of_pass(*compiled, "R2");
+  const auto blit_at = position_of<ir::Blit>(*compiled);
+  EXPECT_LT(std::max(first_at, second_at), blit_at) << compiled->dump();
+  EXPECT_TRUE(runs_between(*compiled, std::min(first_at, second_at), std::max(first_at, second_at)).empty())
+    << compiled->dump();
+
+  const auto root = module.resource_root(image);
+  const auto barriers = image_barriers(module, *compiled);
+  const auto on_image = std::ranges::count_if(barriers, [&](const Barrier& barrier) {
+    return barrier.resource == root;
+  });
+  ASSERT_EQ(on_image, 3) << compiled->dump();
+  const auto reads = std::ranges::find_if(barriers, [&](const Barrier& barrier) {
+    return barrier.resource == root && barrier.new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  });
+  ASSERT_NE(reads, barriers.end());
+  EXPECT_EQ(reads->dst, Access::ComputeSampled | Access::FragmentSampled);
+  const auto transfers = std::ranges::find_if(barriers, [&](const Barrier& barrier) {
+    return barrier.resource == root && barrier.new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  });
+  ASSERT_NE(transfers, barriers.end());
+  EXPECT_EQ(transfers->old_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_FALSE(runs_between(*compiled, std::max(first_at, second_at), blit_at).empty()) << compiled->dump();
+}
+
+TEST(RenderGraphOpt, BufferAndImageBarriersOfOneBatchShareARun) {
+  auto module = Module{};
+  const auto image = write_pass(module, "A1", module.transient_image(transient_info()));
+  const auto buffer = write_pass(module, "B1", module.transient_buffer({.size = 128}));
+  const auto a2 = chain_pass(module, "A2", image, module.transient_image(transient_info()));
+  const auto b2 = module
+                    .begin_compute(
+                      {{buffer, Access::ComputeRead}, {module.transient_image(transient_info()), Access::ComputeWrite}}
+                    )
+                    .with_name("B2")
+                    .bind_compute_pipeline(pipeline(0))
+                    .dispatch(1_u32, 1_u32, 1_u32)
+                    .end_compute()[1];
+  const auto roots = std::array{a2, b2};
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+
+  const auto passes = passes_of(*compiled);
+  ASSERT_EQ(passes.size(), 4u);
+  const auto between = runs_between(*compiled, passes[1].position, passes[2].position);
+  ASSERT_EQ(between.size(), 1u) << compiled->dump();
+  EXPECT_GE(between[0].images, 1u);
+  EXPECT_GE(between[0].memories, 1u);
+}
+
+TEST(RenderGraphOpt, HostCallbackPassesKeepTheirRelativeOrder) {
+  auto module = Module{};
+  const auto callback = module.declare_callback_var("host");
+  const auto called = [&](std::string_view name, ValueID source, ValueID target) -> ValueID {
+    if (!is_valid(source)) {
+      return module.begin_compute({{target, Access::ComputeWrite}})
+        .with_name(name)
+        .record_from(callback)
+        .end_compute()[0];
+    }
+
+    return module.begin_compute({{source, Access::ComputeSampled}, {target, Access::ComputeWrite}})
+      .with_name(name)
+      .record_from(callback)
+      .end_compute()[1];
+  };
+  const auto a1 = called("H1", ValueID::Invalid, module.transient_image(transient_info()));
+  const auto a2 = called("H2", a1, module.transient_image(transient_info()));
+  const auto a3 = called("H3", a2, module.transient_image(transient_info()));
+  const auto b1 = called("H4", ValueID::Invalid, module.transient_image(transient_info()));
+  const auto roots = std::array{a3, b1};
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(pass_names(*compiled), (std::vector<std::string>{"H1", "H2", "H3", "H4"})) << compiled->dump();
+}
+
+TEST(RenderGraphOpt, APassInASelectionArmStaysInItsBlock) {
+  auto module = Module{};
+  const auto base = write_pass(module, "base", module.transient_image(transient_info()));
+  const auto before = write_pass(module, "before", module.transient_image(transient_info()));
+  const auto enabled = module.declare_bool_var("enabled", true);
+  const auto chosen = module.set_condition(
+    enabled,
+    [&](Module& arm) -> ValueID {
+      const auto first = chain_pass(arm, "T1", base, arm.transient_image(transient_info()));
+      return chain_pass(arm, "T2", first, arm.transient_image(transient_info()));
+    },
+    [&](Module& arm) -> ValueID { return write_pass(arm, "E1", arm.transient_image(transient_info())); }
+  );
+  const auto after = chain_pass(module, "after", chosen, module.transient_image(transient_info()));
+  const auto roots = std::array{after, before};
+  const auto compiled = module.compile_all(PipelineBindings::unchecked(), roots);
+  ASSERT_TRUE(compiled.has_value());
+
+  const auto branches = find_all<ir::BranchConditional>(*compiled);
+  ASSERT_EQ(branches.size(), 1u) << compiled->dump();
+  const auto true_at = compiled->label_index(branches[0]->true_label);
+  const auto false_at = compiled->label_index(branches[0]->false_label);
+  ASSERT_TRUE(true_at.has_value());
+  ASSERT_TRUE(false_at.has_value());
+  const auto branch_at = positions<ir::BranchConditional>(*compiled)[0];
+  const auto merge = find_all<ir::SelectionMerge>(*compiled)[0]->merge;
+  const auto merge_at = compiled->label_index(merge);
+  ASSERT_TRUE(merge_at.has_value());
+
+  EXPECT_LT(position_of_pass(*compiled, "before"), branch_at) << compiled->dump();
+  EXPECT_GT(position_of_pass(*compiled, "T1"), *true_at);
+  EXPECT_LT(position_of_pass(*compiled, "T2"), *false_at);
+  EXPECT_GT(position_of_pass(*compiled, "T2"), position_of_pass(*compiled, "T1"));
+  EXPECT_GT(position_of_pass(*compiled, "E1"), *false_at);
+  EXPECT_LT(position_of_pass(*compiled, "E1"), *merge_at);
+  EXPECT_GT(position_of_pass(*compiled, "after"), *merge_at);
+}
+
+TEST(RenderGraphOpt, APerMipChainKeepsItsOrder) {
+  auto module = Module{};
+  auto info = untyped_info();
+  info.mip_levels = 4;
+  const auto pyramid = module.transient_image(info);
+  auto current = pyramid;
+  for (u32 level = 1; level < 4; level++) {
+    current = module
+                .begin_compute(
+                  {{module.mip(current, level - 1), Access::ComputeSampled},
+                   {module.mip(current, level), Access::ComputeWrite}}
+                )
+                .with_name("M" + std::to_string(level))
+                .bind_compute_pipeline(pipeline(0))
+                .dispatch(1_u32, 1_u32, 1_u32)
+                .end_compute()[1];
+  }
+
+  const auto compiled = compile(module, module.export_to(module.whole(current), Access::FragmentSampled));
+  EXPECT_EQ(pass_names(compiled), (std::vector<std::string>{"M1", "M2", "M3"})) << compiled.dump();
+  const auto passes = passes_of(compiled);
+  EXPECT_FALSE(runs_between(compiled, passes[0].position, passes[1].position).empty()) << compiled.dump();
+  EXPECT_FALSE(runs_between(compiled, passes[1].position, passes[2].position).empty()) << compiled.dump();
 }
 
 } // namespace vir::tests

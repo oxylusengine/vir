@@ -12,7 +12,7 @@ static auto alloc_id(u32& next_id) -> ValueID {
   return static_cast<ValueID>(next_id++);
 }
 
-static auto is_global(const IR& ir) -> bool {
+auto is_global(const IR& ir) -> bool {
   return std::holds_alternative<ir::Type>(ir) || std::holds_alternative<ir::Constant>(ir) ||
          std::holds_alternative<ir::Variable>(ir) || std::holds_alternative<ir::Array>(ir) ||
          std::holds_alternative<ir::ConstructBuffer>(ir) || std::holds_alternative<ir::ConstructImage>(ir) ||
@@ -99,7 +99,9 @@ auto Module::lower(this const Module& self, const PipelineBindings& pipelines, s
   }
 
   nodes = self.fold_clears(std::move(*resolved));
-  nodes = self.sync(std::move(nodes), next_id);
+  auto batches = ankerl::unordered_dense::map<ValueID, u32>{};
+  nodes = self.schedule_passes(std::move(nodes), batches);
+  nodes = self.sync(std::move(nodes), next_id, batches);
   nodes = simplify_cfg(std::move(nodes));
   nodes = globals_first(std::move(nodes));
   nodes = self.schedule_barriers(std::move(nodes));

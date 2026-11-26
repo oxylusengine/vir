@@ -329,43 +329,57 @@ struct Execution {
     return self.batch->handle;
   }
 
-  auto record_memory_barriers(this Execution& self, std::span<const Instr> entries) -> void {
-    ZoneScoped;
-    auto src = Access::Empty;
-    auto dst = Access::Empty;
-    for (const auto& instruction : entries) {
-      const auto& entry = std::get<ir::MemoryBarrier>(instruction.ir);
-      src |= self.get<Access>(entry.src_access);
-      dst |= self.get<Access>(entry.dst_access);
-    }
-    const auto barrier = CommandBuffer::memory_barrier_info(src, dst);
-    self.batch->pipeline_barrier(std::span(&barrier, 1), {});
-  }
-
-  auto record_image_barriers(this Execution& self, std::span<const Instr> entries) -> void {
+  // one dependency per run of barriers, split only where image transitions overlap and so must stay ordered
+  auto record_barriers(this Execution& self, std::span<const Instr> entries) -> void {
     ZoneScoped;
     ScopedStack stack;
-    const auto vk_images = stack.alloc<VkImageMemoryBarrier2>(entries.size());
+    auto src = Access::Empty;
+    auto dst = Access::Empty;
+    auto image_entries = 0_sz;
+    for (const auto& instruction : entries) {
+      if (const auto* entry = std::get_if<ir::MemoryBarrier>(&instruction.ir)) {
+        src |= self.get<Access>(entry->src_access);
+        dst |= self.get<Access>(entry->dst_access);
+      } else {
+        image_entries += 1;
+      }
+    }
+
+    auto memory = option<VkMemoryBarrier2>{};
+    if (!is_empty(src) || !is_empty(dst)) {
+      memory = CommandBuffer::memory_barrier_info(src, dst);
+    }
+
+    const auto vk_images = stack.alloc<VkImageMemoryBarrier2>(image_entries);
     auto image_count = 0_sz;
     const auto flush = [&] -> void {
-      if (image_count != 0) {
-        self.batch->pipeline_barrier({}, vk_images.first(image_count));
-        image_count = 0;
+      if (image_count == 0 && !memory.has_value()) {
+        return;
       }
+
+      const auto memory_span = memory.has_value() ? std::span(&*memory, 1) : std::span<const VkMemoryBarrier2>{};
+      self.batch->pipeline_barrier(memory_span, vk_images.first(image_count));
+      memory = nullopt;
+      image_count = 0;
     };
     for (const auto& instruction : entries) {
-      const auto& entry = std::get<ir::ImageBarrier>(instruction.ir);
-      const auto& root = self.get<ImageAttachment>(entry.value);
-      const auto range = entry.range.apply(root.subresource_range);
+      const auto* entry = std::get_if<ir::ImageBarrier>(&instruction.ir);
+      if (!entry) {
+        continue;
+      }
+
+      const auto& root = self.get<ImageAttachment>(entry->value);
+      const auto range = entry->range.apply(root.subresource_range);
       if (range.levelCount == 0 || range.layerCount == 0) {
         continue;
       }
+
       const auto barrier = CommandBuffer::image_barrier_info(
         root.image.handle,
-        self.get<Access>(entry.src_access),
-        self.get<Access>(entry.dst_access),
-        entry.old_layout,
-        entry.new_layout,
+        self.get<Access>(entry->src_access),
+        self.get<Access>(entry->dst_access),
+        entry->old_layout,
+        entry->new_layout,
         range
       );
       // overlapping transitions need separate calls, including views bound through different roots
@@ -2587,8 +2601,7 @@ auto RenderGraph::execute(this RenderGraph& self, const Program& program, FrameA
 
     if (is_barrier(instruction.ir)) {
       const auto start = pc;
-      const auto memory_barrier = std::holds_alternative<ir::MemoryBarrier>(instruction.ir);
-      while (pc < instructions.size() && instructions[pc].ir.index() == instruction.ir.index()) {
+      while (pc < instructions.size() && is_barrier(instructions[pc].ir)) {
         pc++;
       }
       if (auto ready = execution.ensure_batch(); !ready) {
@@ -2596,11 +2609,7 @@ auto RenderGraph::execute(this RenderGraph& self, const Program& program, FrameA
         return std::unexpected(ready.error());
       }
       const auto entries = std::span(instructions).subspan(start, pc - start);
-      if (memory_barrier) {
-        execution.record_memory_barriers(entries);
-      } else {
-        execution.record_image_barriers(entries);
-      }
+      execution.record_barriers(entries);
       continue;
     } else if (const auto* label = std::get_if<ir::Label>(&instruction.ir)) {
       block = label->label;
