@@ -5,6 +5,11 @@
 #include "vir/Module.hpp"
 
 namespace vir {
+// a state resting at MemoryRead made earlier writes visible to every kind of read
+static auto covers(Access held, Access wanted) -> bool {
+  return contains(held, wanted) || (contains(held, Access::MemoryRead) && !writes(wanted));
+}
+
 struct ImageState {
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   ValueID last_access = ValueID::Invalid;
@@ -135,6 +140,9 @@ struct SyncState {
   ankerl::unordered_dense::map<ValueID, Access> access_values = {};
   std::vector<std::tuple<Access, Access, ValueID>> emitted_memory = {};
   option<usize> insert_at = nullopt;
+  // an export sits at the end of the frame, widening an early barrier with it would make everything after that
+  // barrier wait
+  bool is_exporting = false;
 
   auto place(this SyncState& self, Instr instr) -> void {
     if (self.insert_at.has_value()) {
@@ -285,13 +293,13 @@ struct SyncState {
 
     // reads after reads share the barrier that opened them, a write already waits on every one
     if (!writes(last.access) && !writes(access) && last.access != Access::None) {
-      const auto merged = last.access | access;
-      if (merged == last.access) {
+      if (covers(last.access, access)) {
         return;
       }
 
+      const auto merged = last.access | access;
       auto opened_by = last.opened_by;
-      if (is_valid(opened_by)) {
+      if (is_valid(opened_by) && !self.is_exporting) {
         self.widen(opened_by, access);
       } else {
         opened_by = self.emit_memory_barrier(last, {.last_access = self.read_access(access), .access = access});
@@ -350,13 +358,13 @@ struct SyncState {
 
       auto& state = piece.state;
       if (state.layout == new_layout && !writes(state.access) && !writes(access)) {
-        const auto merged = state.access | access;
-        if (merged == state.access) {
+        if (covers(state.access, access)) {
           continue;
         }
 
+        const auto merged = state.access | access;
         auto opened_by = state.opened_by;
-        if (is_valid(opened_by)) {
+        if (is_valid(opened_by) && !self.is_exporting) {
           self.widen(opened_by, access);
         } else if (state.access != Access::None) {
           opened_by = self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
@@ -414,6 +422,19 @@ struct SyncState {
 
 // a selection leaves a resource in one of two states, so every arm but the first is brought into
 // agreement with the first before control joins
+// both ways hold reads made visible by one barrier ahead of the selection, which already covers each of them
+template <typename State>
+static auto is_shared_read(const State& current, const State& target) -> bool {
+  if constexpr (requires { current.layout; }) {
+    if (current.layout != target.layout) {
+      return false;
+    }
+  }
+
+  return !writes(current.access) && !writes(target.access) && is_valid(current.opened_by) &&
+         current.opened_by == target.opened_by;
+}
+
 static auto join_arms(
   SyncState& sync, Construct construct, usize predecessors, const ankerl::unordered_dense::set<ValueID>& live
 ) -> std::pair<ImageStates, BufferStates> {
@@ -421,18 +442,18 @@ static auto join_arms(
   auto join_images = is_join_from_arm ? construct.arms.front().images : construct.entry_images;
   auto join_buffers = is_join_from_arm ? construct.arms.front().buffers : construct.entry_buffers;
 
-  auto images = std::vector<std::pair<ValueID, const std::vector<ImageSegment>*>>{};
-  for (const auto& [root, segments] : join_images) {
+  auto images = std::vector<std::pair<ValueID, std::vector<ImageSegment>*>>{};
+  for (auto& [root, segments] : join_images) {
     if (live.contains(root)) {
       images.emplace_back(root, &segments);
     }
   }
 
   std::ranges::sort(images, {}, [](const auto& entry) { return std::to_underlying(entry.first); });
-  auto buffers = std::vector<std::pair<ValueID, BufferState>>{};
-  for (const auto& [root, state] : join_buffers) {
+  auto buffers = std::vector<std::pair<ValueID, BufferState*>>{};
+  for (auto& [root, state] : join_buffers) {
     if (live.contains(root)) {
-      buffers.emplace_back(root, state);
+      buffers.emplace_back(root, &state);
     }
   }
 
@@ -453,13 +474,19 @@ static auto join_arms(
         current = entry->second;
       }
 
-      for (const auto& target : *targets) {
+      for (auto& target : *targets) {
         for (const auto& segment : current) {
           if (!segment.range.overlaps(target.range)) {
             continue;
           }
 
           if (segment.state.layout == target.state.layout && segment.state.access == target.state.access) {
+            continue;
+          }
+
+          if (is_shared_read(segment.state, target.state) && segment.range == target.range) {
+            target.state.access |= segment.state.access;
+            target.state.last_access = sync.read_access(target.state.access);
             continue;
           }
 
@@ -475,13 +502,20 @@ static auto join_arms(
     }
 
     auto emitted = std::vector<std::pair<Access, Access>>{};
-    for (const auto& [root, target] : buffers) {
+    for (const auto& [root, joined] : buffers) {
+      auto& target = *joined;
       auto current = BufferState{.last_access = sync.no_access, .access = Access::None};
       if (const auto it = arm.buffers.find(root); it != arm.buffers.end()) {
         current = it->second;
       }
 
       if (current.access == target.access || current.access == Access::None) {
+        continue;
+      }
+
+      if (is_shared_read(current, target)) {
+        target.access |= current.access;
+        target.last_access = sync.read_access(target.access);
         continue;
       }
 
@@ -501,6 +535,28 @@ static auto join_arms(
       std::make_move_iterator(barriers.begin()),
       std::make_move_iterator(barriers.end())
     );
+  }
+
+  // a barrier from the header runs on every way in, one from an arm does not
+  for (auto& [root, segments] : join_images) {
+    const auto entry = construct.entry_images.find(root);
+    for (auto& segment : segments) {
+      const auto is_from_entry = entry != construct.entry_images.end() &&
+                                 std::ranges::any_of(entry->second, [&](const ImageSegment& held) {
+                                   return held.range == segment.range &&
+                                          held.state.opened_by == segment.state.opened_by;
+                                 });
+      if (!is_from_entry) {
+        segment.state.opened_by = ValueID::Invalid;
+      }
+    }
+  }
+
+  for (auto& [root, state] : join_buffers) {
+    const auto entry = construct.entry_buffers.find(root);
+    if (entry == construct.entry_buffers.end() || entry->second.opened_by != state.opened_by) {
+      state.opened_by = ValueID::Invalid;
+    }
   }
 
   return {std::move(join_images), std::move(join_buffers)};
@@ -650,6 +706,7 @@ auto Module::sync(
       current_batch = it->second;
     }
 
+    auto is_merge = false;
     if (const auto* merge = std::get_if<ir::SelectionMerge>(&ir_node)) {
       constructs.push_back({.merge = merge->merge, .entry_images = sync.images, .entry_buffers = sync.buffers});
     } else if (
@@ -668,6 +725,7 @@ auto Module::sync(
     ) {
       auto construct = std::move(constructs.back());
       constructs.pop_back();
+      is_merge = true;
       const auto ways_in = predecessors.contains(label->label) ? predecessors[label->label] : 0;
       const auto live = live_after.contains(label->label) ? live_after[label->label]
                                                           : ankerl::unordered_dense::set<ValueID>{};
@@ -804,6 +862,7 @@ auto Module::sync(
       }
     } else if (const auto* exported = std::get_if<ir::Export>(&ir_node)) {
       const auto access = resolve(exported->access);
+      sync.is_exporting = true;
       for (const auto element : self.resource_elements(exported->resource)) {
         if (self.is_buffer(element)) {
           sync.buffer_barrier(self.resource_root(element), access);
@@ -811,9 +870,13 @@ auto Module::sync(
           sync.transition(element, exported->access, access);
         }
       }
+
+      sync.is_exporting = false;
     }
 
-    if (std::holds_alternative<ir::Label>(ir_node)) {
+    // an arm starts from its header's state, whose barriers run on every way into it, only a join can bring
+    // states from barriers that did not
+    if (const auto* label = std::get_if<ir::Label>(&ir_node); label && !is_merge && predecessors[label->label] > 1) {
       sync.forget_openers();
     }
 

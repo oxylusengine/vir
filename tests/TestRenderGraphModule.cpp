@@ -770,4 +770,87 @@ TEST(RenderGraphModulePort, ReadsNeedingAnotherLayoutStillTransition) {
   EXPECT_EQ(reads[1].new_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 }
 
+static auto read_pass(Module& module, ValueID buffer, Access access) -> ValueID {
+  return module.begin_compute({{buffer, access}})
+    .bind_compute_pipeline(pipeline(0))
+    .dispatch(1_u32, 1_u32, 1_u32)
+    .end_compute()[0];
+}
+
+TEST(RenderGraphModulePort, ABufferRestingAtMemoryReadIsReadAtAnyStageWithoutABarrier) {
+  auto module = Module{};
+  const auto buffer = module.import_buffer({.size = 256}, Access::MemoryRead);
+  const auto computed = read_pass(module, buffer, Access::ComputeRead);
+  const auto uniform = read_pass(module, computed, Access::ComputeUniformRead);
+  const auto compiled = compile(module, module.export_to(uniform, Access::MemoryRead));
+  EXPECT_TRUE(memory_barriers(module, compiled).empty()) << compiled.dump();
+}
+
+TEST(RenderGraphModulePort, AnExportGetsItsOwnBarrierInsteadOfWideningAnEarlierOne) {
+  auto module = Module{};
+  const auto buffer = module.transient_buffer({.size = 256});
+  const auto written = module.begin_compute({{buffer, Access::ComputeWrite}})
+                         .bind_compute_pipeline(pipeline(0))
+                         .dispatch(1_u32, 1_u32, 1_u32)
+                         .end_compute()[0];
+  const auto read = read_pass(module, written, Access::ComputeRead);
+  const auto compiled = compile(module, module.export_to(read, Access::MemoryRead));
+  EXPECT_EQ(
+    memory_barriers(module, compiled),
+    (std::vector<std::pair<Access, Access>>{
+      {Access::ComputeWrite, Access::ComputeRead},
+      {Access::ComputeRead, Access::MemoryRead},
+    })
+  ) << compiled.dump();
+}
+
+TEST(RenderGraphModulePort, ReadsInsideAndAfterASelectionWidenTheBarrierBeforeIt) {
+  auto module = Module{};
+  const auto buffer = module.transient_buffer({.size = 256});
+  const auto written = module.begin_compute({{buffer, Access::ComputeWrite}})
+                         .bind_compute_pipeline(pipeline(0))
+                         .dispatch(1_u32, 1_u32, 1_u32)
+                         .end_compute()[0];
+  const auto read = read_pass(module, written, Access::ComputeRead);
+  const auto enabled = module.declare_bool_var("enabled", true);
+  const auto chosen = module.set_condition(
+    enabled,
+    [&](Module& arm) -> ValueID { return read_pass(arm, read, Access::ComputeUniformRead); },
+    [&](Module& arm) -> ValueID { return read_pass(arm, read, Access::ComputeRead); }
+  );
+  const auto after = read_pass(module, chosen, Access::IndirectRead);
+  const auto compiled = compile(module, after);
+  EXPECT_EQ(
+    memory_barriers(module, compiled),
+    (std::vector<std::pair<Access, Access>>{
+      {Access::ComputeWrite, Access::ComputeRead | Access::ComputeUniformRead | Access::IndirectRead},
+    })
+  ) << compiled.dump();
+}
+
+TEST(RenderGraphModulePort, AReadAfterAWriteInsideOneArmStillWaitsAfterTheJoin) {
+  auto module = Module{};
+  const auto buffer = module.transient_buffer({.size = 256});
+  const auto read = read_pass(module, buffer, Access::ComputeRead);
+  const auto enabled = module.declare_bool_var("enabled", true);
+  const auto chosen = module.set_condition(
+    enabled,
+    [&](Module& arm) -> ValueID {
+      return arm.begin_compute({{read, Access::ComputeWrite}})
+        .bind_compute_pipeline(pipeline(0))
+        .dispatch(1_u32, 1_u32, 1_u32)
+        .end_compute()[0];
+    },
+    [&](Module&) -> ValueID { return read; }
+  );
+  const auto after = read_pass(module, chosen, Access::ComputeRead);
+  const auto compiled = compile(module, after);
+  const auto barriers = memory_barriers(module, compiled);
+  EXPECT_TRUE(
+    std::ranges::any_of(barriers, [](const auto& barrier) {
+      return barrier.first == Access::ComputeWrite && contains(barrier.second, Access::ComputeRead);
+    })
+  ) << compiled.dump();
+}
+
 } // namespace vir::tests
