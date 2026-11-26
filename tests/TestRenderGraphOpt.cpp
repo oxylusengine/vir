@@ -795,4 +795,31 @@ TEST(RenderGraphOpt, APerMipChainKeepsItsOrder) {
   EXPECT_FALSE(runs_between(compiled, passes[1].position, passes[2].position).empty()) << compiled.dump();
 }
 
+TEST(RenderGraphOpt, BarriersOnAnAcquiredImageFollowTheAcquire) {
+  auto module = Module{};
+  const auto swapchain = module.declare_swapchain_var("swapchain");
+  const auto panel = module.import_attachment(
+    ImageAttachment::from_image(
+      Image::imported(VK_NULL_HANDLE, FORMAT, {WIDTH, HEIGHT, 1}, vir::Samples::e1),
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    ),
+    Access::FragmentSampled
+  );
+  const auto image = module.acquire_next_image_from(swapchain, FORMAT, vir::Samples::e1);
+  const auto drawn = module.begin_rendering({{image, Access::ColorRW}, {panel, Access::FragmentSampled}})
+                       .with_name("ui")
+                       .bind_graphics_pipeline(pipeline(1))
+                       .draw(3_u32, 1_u32)
+                       .end_rendering()[0];
+  const auto compiled = compile(module, module.present(drawn));
+  const auto defined_at = position_of<ir::SwapchainImage>(compiled);
+  ASSERT_NE(defined_at, ~0_sz) << compiled.dump();
+  for (usize index = 0; index < compiled.instructions.size(); index++) {
+    const auto* barrier = std::get_if<ir::ImageBarrier>(&compiled.instructions[index].ir);
+    if (barrier && module.resource_root(barrier->value) == image) {
+      EXPECT_GT(index, defined_at) << compiled.dump();
+    }
+  }
+}
+
 } // namespace vir::tests

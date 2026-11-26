@@ -234,6 +234,12 @@ static auto schedule_run(
 
     if (!is_value) {
       for (const auto& held : unit.accesses) {
+        // a batch's barriers open it, so a root defined in this run (an acquired swapchain image) has to exist
+        // before the batch that waits on it starts
+        if (const auto defined = unit_of.find(held.root); defined != unit_of.end() && defined->second != unit_index) {
+          batch = std::max(batch, units[defined->second].batch + 1);
+        }
+
         const auto is_image = root_kind(module, held.root) == ScheduleRoot::Image;
         const auto it = uses.find(held.root);
         if (it == uses.end()) {
