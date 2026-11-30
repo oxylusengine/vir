@@ -1,3 +1,4 @@
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <tracy/Tracy.hpp>
@@ -20,10 +21,13 @@ struct ImageState {
   ValueID opened_by = ValueID::Invalid;
   // the queues whose accesses later work waits on, more than one only where branches joined
   DomainFlag owner = DomainFlag::None;
+  // reads on other queues that waited on the owner instead of taking the contents over, by queue index. a write
+  // or layout change waits on them, the owner's own reads do not
+  std::array<Access, 3> shared = {};
 
   auto is_same(this const ImageState& self, const ImageState& other) -> bool {
     return self.layout == other.layout && self.last_access == other.last_access && self.access == other.access &&
-           self.owner == other.owner;
+           self.owner == other.owner && self.shared == other.shared;
   }
 };
 
@@ -40,9 +44,21 @@ struct BufferState {
   Access access = Access::Empty;
   ValueID opened_by = ValueID::Invalid;
   DomainFlag owner = DomainFlag::None;
+  std::array<Access, 3> shared = {};
 };
 
 static auto is_single(DomainFlag domains) -> bool { return std::popcount(std::to_underlying(domains)) == 1; }
+
+static auto sharers_of(const std::array<Access, 3>& shared) -> DomainFlag {
+  auto result = DomainFlag::None;
+  for (const auto domain : {DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer}) {
+    if (shared[queue_index(domain)] != Access::Empty) {
+      result |= domain;
+    }
+  }
+
+  return result;
+}
 
 template <typename F>
 static auto for_each_domain(DomainFlag domains, F&& visit) -> void {
@@ -169,6 +185,8 @@ struct SyncState {
   // an export sits at the end of the frame, widening an early barrier with it would make everything after that
   // barrier wait
   bool is_exporting = false;
+  // a join cannot tell which arm's readers waited on the owner, so reads share a state only outside selections
+  bool is_sharing = true;
 
   auto open_at(this SyncState& self, usize at) -> void {
     self.release_at = at;
@@ -342,6 +360,12 @@ struct SyncState {
     return true;
   }
 
+  // a read on another queue can leave an image with its owner unless moving it between families takes an ownership
+  // transfer
+  auto is_shareable(this const SyncState& self, ValueID root, DomainFlag owner) -> bool {
+    return self.is_sharing && is_single(owner) && (!self.is_exclusive(root) || !self.crosses_family(owner));
+  }
+
   // the batch waits on the queues `others` last used a resource on before it touches it at `access`
   auto queue_sync(this SyncState& self, DomainFlag others, Access access) -> void {
     if (is_valid(self.pending_sync)) {
@@ -389,8 +413,11 @@ struct SyncState {
     }
 
     self.queue_sync(others, access);
-    // a join can leave this queue's own accesses in the state too, which the queue wait does not order
-    const auto is_own = intersects(state.owner, self.queue);
+    // a join or a shared read can leave this queue's own accesses in the state too, which the queue wait does not
+    // order
+    const auto held = state.shared[queue_index(self.queue)];
+    const auto is_own = intersects(state.owner, self.queue) || held != Access::Empty;
+    const auto own = (intersects(state.owner, self.queue) ? state.access : Access::Empty) | held | access;
     auto opened_by = ValueID::Invalid;
     if (is_transfer) {
       self.place_release({
@@ -411,7 +438,7 @@ struct SyncState {
       self.place({
         .id = opened_by,
         .ir = ir::ImageBarrier{
-          .src_access = is_own ? self.access_id(state.access | access) : access_id,
+          .src_access = is_own ? self.access_id(own) : access_id,
           .dst_access = access_id,
           .old_layout = state.layout,
           .new_layout = new_layout,
@@ -423,7 +450,7 @@ struct SyncState {
         },
       });
     } else if (state.layout != new_layout || is_own) {
-      const auto source = is_own ? self.access_id(state.access | access) : access_id;
+      const auto source = is_own ? self.access_id(own) : access_id;
       opened_by = self.emit_image_barrier(
         {.layout = state.layout, .last_access = source},
         access_id,
@@ -440,6 +467,109 @@ struct SyncState {
       .opened_by = opened_by,
       .owner = self.queue,
     };
+  }
+
+  // a read on a queue that does not own an image waits on the owner and leaves the contents with it, so the
+  // owner's later reads run alongside this one instead of waiting on it
+  auto share(
+    this SyncState& self,
+    ValueID root,
+    const Subresource& range,
+    ImageState& state,
+    ValueID access_id,
+    Access access,
+    VkImageLayout new_layout
+  ) -> bool {
+    const auto reader = queue_index(self.queue);
+    if (state.layout == new_layout) {
+      const auto held = state.shared[reader];
+      if (held == Access::Empty) {
+        self.queue_sync(state.owner, access);
+      } else if (!covers(held, access)) {
+        self.emit_image_barrier(
+          {.layout = state.layout, .last_access = self.read_access(held)},
+          access_id,
+          new_layout,
+          root,
+          range
+        );
+      }
+    } else {
+      // the owner moves the layout ahead of its signal, only graphics has the stages of every reader
+      const auto is_movable = state.owner == DomainFlag::Graphics && state.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                              is_empty(sharers_of(state.shared)) && !self.is_exporting;
+      if (!is_movable) {
+        return false;
+      }
+
+      const auto opened_by = self.alloc();
+      self.place_release({
+        .id = opened_by,
+        .ir = ir::ImageBarrier{
+          .src_access = state.last_access,
+          .dst_access = access_id,
+          .old_layout = state.layout,
+          .new_layout = new_layout,
+          .value = root,
+          .range = range,
+          .domain = state.owner,
+        },
+      });
+      self.queue_sync(state.owner, access);
+      state = {
+        .layout = new_layout,
+        .last_access = access_id,
+        .access = access,
+        .opened_by = opened_by,
+        .owner = state.owner,
+      };
+    }
+
+    if (self.crosses_family(state.owner)) {
+      self.concurrent.insert(root);
+    }
+
+    state.shared[reader] |= access;
+    return true;
+  }
+
+  // a branch's arms are reconciled on one queue each, so the owner waits on the other queues' reads of what a
+  // selection touches before it opens
+  auto settle(this SyncState& self, const ankerl::unordered_dense::set<ValueID>& roots) -> void {
+    auto pending = std::array<DomainFlag, 3>{};
+    const auto take = [&](DomainFlag owner, std::array<Access, 3>& shared) {
+      const auto readers = difference(sharers_of(shared), owner);
+      if (!is_empty(readers) && is_single(owner)) {
+        pending[queue_index(owner)] |= readers;
+      }
+
+      shared = {};
+    };
+    for (const auto root : roots) {
+      if (const auto it = self.images.find(root); it != self.images.end()) {
+        for (auto& segment : it->second) {
+          take(segment.state.owner, segment.state.shared);
+        }
+      }
+
+      if (const auto it = self.buffers.find(root); it != self.buffers.end()) {
+        take(it->second.owner, it->second.shared);
+      }
+    }
+
+    const auto queue = self.queue;
+    for (const auto domain : {DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer}) {
+      if (is_empty(pending[queue_index(domain)])) {
+        continue;
+      }
+
+      self.queue = domain;
+      self.open_at(self.result->size());
+      self.queue_sync(pending[queue_index(domain)], Access::MemoryRead);
+    }
+
+    self.queue = queue;
+    self.open_at(self.result->size());
   }
 
   // a barrier in an earlier block does not cover every way into the next one
@@ -463,12 +593,33 @@ struct SyncState {
       last = it->second;
     }
 
-    // buffers are shared between families, so the queue wait alone hands one over
-    if (const auto others = difference(last.owner, self.queue); !is_empty(others)) {
-      self.queue_sync(others, access);
+    // a read on another queue waits on the owner and leaves the buffer with it
+    const auto others = difference(last.owner, self.queue);
+    if (!is_empty(others) && !writes(access) && self.is_sharing && is_single(last.owner)) {
+      auto& held = last.shared[queue_index(self.queue)];
+      if (held == Access::Empty) {
+        self.queue_sync(last.owner, access);
+      } else if (!covers(held, access)) {
+        self.emit_memory_barrier(
+          {.last_access = self.read_access(held), .access = held},
+          {.last_access = self.read_access(access), .access = access}
+        );
+      }
+
+      held |= access;
+      self.buffers.insert_or_assign(root, last);
+      return;
+    }
+
+    // buffers are shared between families, so the queue wait alone hands one over. a write also waits on every
+    // queue still reading
+    const auto readers = difference(sharers_of(last.shared), self.queue);
+    if (!is_empty(others) || (!is_empty(readers) && writes(access))) {
+      self.queue_sync(others | readers, access);
       auto next = BufferState{.last_access = self.access_id(access), .access = access, .owner = self.queue};
-      if (intersects(last.owner, self.queue)) {
-        const auto held = last.access | access;
+      const auto shared = last.shared[queue_index(self.queue)];
+      if (intersects(last.owner, self.queue) || shared != Access::Empty) {
+        const auto held = (intersects(last.owner, self.queue) ? last.access : Access::Empty) | shared | access;
         next.opened_by = self.emit_memory_barrier({.last_access = self.access_id(held), .access = held}, next);
       }
 
@@ -499,12 +650,17 @@ struct SyncState {
           .access = merged,
           .opened_by = opened_by,
           .owner = self.queue,
+          .shared = last.shared,
         }
       );
       return;
     }
 
     auto next = BufferState{.last_access = self.access_id(access), .access = access, .owner = self.queue};
+    if (!writes(access)) {
+      next.shared = last.shared;
+    }
+
     if (last.last_access != next.last_access) {
       if (last.access != Access::None) {
         next.opened_by = self.emit_memory_barrier(last, next);
@@ -552,8 +708,18 @@ struct SyncState {
       }
 
       auto& state = piece.state;
-      if (const auto others = difference(state.owner, self.queue); !is_empty(others)) {
-        state = self.cross(root, piece.range, state, others, access_id, access, new_layout);
+      const auto others = difference(state.owner, self.queue);
+      if (
+        !is_empty(others) && !writes(access) && self.is_shareable(root, state.owner) &&
+        self.share(root, piece.range, state, access_id, access, new_layout)
+      ) {
+        continue;
+      }
+
+      // a write or a layout change also waits on every queue still reading
+      const auto readers = difference(sharers_of(state.shared), self.queue);
+      if (!is_empty(others) || (!is_empty(readers) && (writes(access) || state.layout != new_layout))) {
+        state = self.cross(root, piece.range, state, others | readers, access_id, access, new_layout);
         continue;
       }
 
@@ -579,6 +745,7 @@ struct SyncState {
           .access = merged,
           .opened_by = opened_by,
           .owner = self.queue,
+          .shared = state.shared,
         };
         continue;
       }
@@ -590,6 +757,7 @@ struct SyncState {
         .access = access,
         .opened_by = opened_by,
         .owner = self.queue,
+        .shared = writes(access) ? std::array<Access, 3>{} : state.shared,
       };
     }
 
@@ -974,6 +1142,39 @@ auto Module::sync(
     }
   }
 
+  // what each selection touches, whose readers on other queues are settled before it opens
+  auto construct_roots = ankerl::unordered_dense::map<ValueID, ankerl::unordered_dense::set<ValueID>>{};
+  {
+    auto open = std::vector<std::pair<ValueID, LabelID>>{};
+    auto uses = std::vector<ValueID>{};
+    for (const auto& node : nodes) {
+      if (const auto* merge = std::get_if<ir::SelectionMerge>(&node.ir)) {
+        open.emplace_back(node.id, merge->merge);
+        construct_roots[node.id];
+        continue;
+      }
+
+      if (
+        const auto* label = std::get_if<ir::Label>(&node.ir);
+        label && !open.empty() && open.back().second == label->label
+      ) {
+        open.pop_back();
+        continue;
+      }
+
+      if (open.empty()) {
+        continue;
+      }
+
+      uses.clear();
+      self.resource_uses(node.ir, uses);
+      visit_operands(node.ir, [&](ValueID operand) { uses.push_back(self.resource_root(operand)); });
+      for (const auto& [selection, merge] : open) {
+        construct_roots[selection].insert(uses.begin(), uses.end());
+      }
+    }
+  }
+
   auto result = std::vector<Instr>{};
   result.reserve(nodes.size() * 2);
   auto sync = SyncState{
@@ -989,6 +1190,7 @@ auto Module::sync(
   auto current_batch = option<ScheduledBatch>{};
   for (auto& node : nodes) {
     sync.emitted_memory.clear();
+    sync.is_sharing = constructs.empty();
     const auto id = node.id;
     auto& ir_node = node.ir;
 
@@ -1007,6 +1209,7 @@ auto Module::sync(
 
     auto is_merge = false;
     if (const auto* merge = std::get_if<ir::SelectionMerge>(&ir_node)) {
+      sync.settle(construct_roots[id]);
       constructs.push_back({.merge = merge->merge, .entry_images = sync.images, .entry_buffers = sync.buffers});
     } else if (
       const auto* branch = std::get_if<ir::Branch>(&ir_node);

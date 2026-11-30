@@ -205,6 +205,12 @@ TEST(RenderGraphMultiQueue, EveryBarrierBelongsToTheQueueOfThePassItPrecedes) {
       continue;
     }
 
+    // what runs ahead of a sync is recorded on the queue it waits on, before that queue signals
+    if (const auto* sync = std::get_if<ir::QueueSync>(&ir)) {
+      expected = sync->src;
+      continue;
+    }
+
     if (const auto domain = barrier_domain_of(ir)) {
       ASSERT_TRUE(expected.has_value()) << compiled.dump();
       EXPECT_EQ(*domain, *expected) << "instruction " << index - 1 << "\n" << compiled.dump();
@@ -391,6 +397,134 @@ TEST(RenderGraphMultiQueue, ATransferCommandOnABufferSyncsToAComputeReader) {
       EXPECT_NE(barrier->domain, DomainFlag::Compute) << compiled.dump();
     }
   }
+}
+
+static auto read_on_both(Module& module, ValueID resource) -> ValueID {
+  const auto written = write_on(module, resource, DomainFlag::Graphics);
+  const auto read = write_on(module, written, DomainFlag::Compute, Access::ComputeSampled);
+  return write_on(module, read, DomainFlag::Graphics, Access::ComputeSampled);
+}
+
+TEST(RenderGraphMultiQueue, ReadsOfOneImageOnTwoQueuesWaitOnlyOnTheWriter) {
+  auto module = Module{};
+  const auto root = read_on_both(module, module.transient_image(transient_info()));
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto syncs = queue_syncs(compiled);
+  ASSERT_EQ(syncs.size(), 1u) << compiled.dump();
+  EXPECT_EQ(syncs[0].second.src, DomainFlag::Graphics);
+  EXPECT_EQ(syncs[0].second.dst, DomainFlag::Compute);
+
+  const auto images = find_all<ir::ConstructImage>(compiled);
+  ASSERT_EQ(images.size(), 1u);
+  EXPECT_TRUE(images[0]->is_concurrent) << compiled.dump();
+}
+
+TEST(RenderGraphMultiQueue, TheWriterMovesASharedReadLayoutBeforeItSignals) {
+  auto module = Module{};
+  const auto root = read_on_both(module, module.transient_image(transient_info()));
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto syncs = queue_syncs(compiled);
+  ASSERT_EQ(syncs.size(), 1u) << compiled.dump();
+
+  auto moves = 0_sz;
+  for (const auto& [index, barrier] : image_barrier_entries(compiled)) {
+    EXPECT_EQ(barrier.domain, DomainFlag::Graphics) << compiled.dump();
+    if (barrier.new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+      moves += 1;
+      EXPECT_LT(index, syncs[0].first) << compiled.dump();
+    }
+  }
+
+  EXPECT_EQ(moves, 1u) << compiled.dump();
+}
+
+TEST(RenderGraphMultiQueue, AWriteAfterReadsOnTwoQueuesWaitsOnTheOtherReader) {
+  auto module = Module{};
+  const auto read = read_on_both(module, module.transient_image(transient_info()));
+  const auto root = write_on(module, read, DomainFlag::Graphics);
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto syncs = queue_syncs(compiled);
+  ASSERT_EQ(syncs.size(), 2u) << compiled.dump();
+  EXPECT_EQ(syncs[1].second.src, DomainFlag::Compute);
+  EXPECT_EQ(syncs[1].second.dst, DomainFlag::Graphics);
+
+  const auto computes = positions_of<ir::BeginCompute>(compiled);
+  ASSERT_EQ(computes.size(), 4u) << compiled.dump();
+  EXPECT_GT(syncs[1].first, computes[2]);
+  EXPECT_LT(syncs[1].first, computes[3]);
+}
+
+TEST(RenderGraphMultiQueue, ReadsOfOneBufferOnTwoQueuesWaitOnlyOnTheWriter) {
+  auto module = Module{};
+  const auto buffer = module.transient_buffer({.size = 256});
+  const auto written = write_on(module, buffer, DomainFlag::Graphics);
+  const auto read = write_on(module, written, DomainFlag::Compute, Access::ComputeRead);
+  const auto again = write_on(module, read, DomainFlag::Graphics, Access::ComputeRead);
+  const auto root = write_on(module, again, DomainFlag::Graphics);
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto syncs = queue_syncs(compiled);
+  ASSERT_EQ(syncs.size(), 2u) << compiled.dump();
+  EXPECT_EQ(syncs[0].second.src, DomainFlag::Graphics);
+  EXPECT_EQ(syncs[0].second.dst, DomainFlag::Compute);
+  EXPECT_EQ(syncs[1].second.src, DomainFlag::Compute);
+  EXPECT_EQ(syncs[1].second.dst, DomainFlag::Graphics);
+
+  const auto computes = positions_of<ir::BeginCompute>(compiled);
+  ASSERT_EQ(computes.size(), 4u) << compiled.dump();
+  EXPECT_GT(syncs[1].first, computes[2]);
+}
+
+TEST(RenderGraphMultiQueue, AnImportedImageReadOnTwoFamiliesIsStillHandedOver) {
+  auto module = Module{};
+  const auto root = read_on_both(module, import_general(module, 7));
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto syncs = queue_syncs(compiled);
+  ASSERT_EQ(syncs.size(), 2u) << compiled.dump();
+  EXPECT_EQ(syncs[1].second.src, DomainFlag::Compute);
+  EXPECT_EQ(syncs[1].second.dst, DomainFlag::Graphics);
+}
+
+TEST(RenderGraphMultiQueue, ASelectionThatWritesASharedImageWaitsOnTheOtherReaderFirst) {
+  auto module = Module{};
+  const auto read = read_on_both(module, module.transient_image(transient_info()));
+  const auto is_written = module.declare_bool_var("is_written", true);
+  const auto chosen = module.set_condition(
+    is_written,
+    [&](Module& arm) -> ValueID { return write_on(arm, read, DomainFlag::Graphics); },
+    [&](Module&) -> ValueID { return read; }
+  );
+  const auto root = write_on(module, chosen, DomainFlag::Graphics, Access::ComputeRead);
+  const auto compiled = compile_on(module, root, async_topology());
+  const auto branch = position_of<ir::BranchConditional>(compiled);
+  ASSERT_NE(branch, ~0_sz) << compiled.dump();
+
+  auto is_settled = false;
+  for (const auto& [index, sync] : queue_syncs(compiled)) {
+    is_settled |= index < branch && sync.src == DomainFlag::Compute && sync.dst == DomainFlag::Graphics;
+  }
+
+  EXPECT_TRUE(is_settled) << compiled.dump();
+}
+
+TEST(RenderGraphMultiQueue, ASelectionThatLeavesASharedImageAloneDoesNotWaitOnItsReader) {
+  auto module = Module{};
+  const auto read = read_on_both(module, module.transient_image(transient_info()));
+  const auto other = module.transient_buffer({.size = 256});
+  const auto is_written = module.declare_bool_var("is_written", true);
+  const auto chosen = module.set_condition(
+    is_written,
+    [&](Module& arm) -> ValueID { return write_on(arm, other, DomainFlag::Graphics); },
+    [&](Module&) -> ValueID { return other; }
+  );
+  const auto image_root = write_on(module, read, DomainFlag::Graphics, Access::ComputeSampled);
+  const auto roots = std::array{image_root, write_on(module, chosen, DomainFlag::Graphics, Access::ComputeRead)};
+  auto bindings = PipelineBindings::unchecked();
+  bindings.topology = async_topology();
+  const auto compiled = module.compile_all(bindings, roots);
+  ASSERT_TRUE(compiled.has_value());
+  const auto syncs = queue_syncs(*compiled);
+  ASSERT_EQ(syncs.size(), 1u) << compiled->dump();
+  EXPECT_EQ(syncs[0].second.dst, DomainFlag::Compute);
 }
 
 static auto branched_write(Module& module, ValueID resource, Access after_access) -> ValueID {

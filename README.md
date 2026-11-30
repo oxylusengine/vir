@@ -157,8 +157,11 @@ Executions stay ordered across queues:
 
 Async work therefore overlaps graphics work inside one execution, not across frames.
 
-A resource read on two queues is handed from one queue to the other, so those reads run one after
-the other.
+Reads on two queues run side by side. A read on a queue that does not own a resource waits only on the
+queue that last wrote it and leaves the contents there, and the next write or layout change waits on every
+reader. Where the read needs a new layout, graphics moves it before it signals. Imported images that cross
+families are still handed over, and reads inside a selection are not shared, so the owner waits on the other
+queues' reads before a selection touches what they read.
 
 ## Variables and programs
 
