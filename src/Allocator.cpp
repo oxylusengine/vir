@@ -511,7 +511,7 @@ auto PersistentAllocator::allocate_image(this PersistentAllocator& self, const I
     flags |= ImageCreateFlags::MutableFormat;
   }
 
-  const auto create_info = VkImageCreateInfo{
+  auto create_info = VkImageCreateInfo{
     .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
     .pNext = info.view_formats.empty() ? nullptr : &format_list,
     .flags = static_cast<VkImageCreateFlags>(flags),
@@ -528,6 +528,11 @@ auto PersistentAllocator::allocate_image(this PersistentAllocator& self, const I
     .pQueueFamilyIndices = nullptr,
     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
+  if (info.is_concurrent && self.queue_families.size() > 1) {
+    create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    create_info.queueFamilyIndexCount = static_cast<u32>(self.queue_families.size());
+    create_info.pQueueFamilyIndices = self.queue_families.data();
+  }
 
   const auto allocation_info = vma_create_info(info.location);
   VkImage handle = VK_NULL_HANDLE;
@@ -586,6 +591,7 @@ auto ImageCacheKey::from(const ImageInfo& info) -> ImageCacheKey {
     .samples = info.samples,
     .location = info.location,
     .view_formats = info.view_formats,
+    .is_concurrent = info.is_concurrent,
   };
 }
 
@@ -594,7 +600,7 @@ auto ImageCacheKey::operator==(const ImageCacheKey& other) const -> bool {
          extent.depth == other.extent.depth && format == other.format && usage == other.usage &&
          image_type == other.image_type && flags == other.flags && mip_levels == other.mip_levels &&
          array_layers == other.array_layers && samples == other.samples && location == other.location &&
-         view_formats == other.view_formats;
+         view_formats == other.view_formats && is_concurrent == other.is_concurrent;
 }
 
 auto ImageCacheKeyHash::operator()(const ImageCacheKey& key) const noexcept -> u64 {
@@ -610,6 +616,7 @@ auto ImageCacheKeyHash::operator()(const ImageCacheKey& key) const noexcept -> u
     key.array_layers,
     static_cast<u32>(key.samples),
     static_cast<u32>(key.location),
+    static_cast<u32>(key.is_concurrent),
   };
   return ankerl::unordered_dense::detail::wyhash::mix(
     hash_bytes(words, sizeof(words)),

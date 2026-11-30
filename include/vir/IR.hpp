@@ -234,6 +234,7 @@ struct ConstructImage {
   VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   ValueID initial_access = ValueID::Invalid;
   ValueID name = ValueID::Invalid;
+  bool is_concurrent = false;
 };
 
 // a narrower view of an image, its range relative to the root image's own range
@@ -460,6 +461,7 @@ struct EndRendering {
 struct BeginCompute {
   std::vector<std::pair<ValueID, ValueID>> attachments = {};
   ValueID name = ValueID::Invalid;
+  DomainFlag domain = DomainFlag::Graphics;
 };
 
 struct Dispatch {
@@ -516,6 +518,7 @@ struct Phi {
 struct MemoryBarrier {
   ValueID src_access = ValueID::Invalid;
   ValueID dst_access = ValueID::Invalid;
+  DomainFlag domain = DomainFlag::Graphics;
 };
 
 struct ImageBarrier {
@@ -526,8 +529,16 @@ struct ImageBarrier {
   // the root image, its range relative to the root's own
   ValueID value = ValueID::Invalid;
   Subresource range = {};
+  DomainFlag domain = DomainFlag::Graphics;
+  DomainFlag src_owner = DomainFlag::None;
+  DomainFlag dst_owner = DomainFlag::None;
 };
 
+struct QueueSync {
+  DomainFlag src = DomainFlag::None;
+  DomainFlag dst = DomainFlag::None;
+  ValueID dst_access = ValueID::Invalid;
+};
 } // namespace ir
 
 using IR = std::variant<
@@ -580,7 +591,8 @@ using IR = std::variant<
   ir::Return,
   ir::Phi,
   ir::MemoryBarrier,
-  ir::ImageBarrier>;
+  ir::ImageBarrier,
+  ir::QueueSync>;
 
 struct Instr {
   ValueID id = ValueID::Invalid;
@@ -814,6 +826,8 @@ auto visit_operands(const IR& ir, F&& visit) -> void {
         visit(node.src_access);
         visit(node.dst_access);
         visit(node.value);
+      } else if constexpr (std::is_same_v<T, ir::QueueSync>) {
+        visit(node.dst_access);
       }
     },
     ir

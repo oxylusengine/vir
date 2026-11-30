@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "vir/IR.hpp"
+#include "vir/Queue.hpp"
 #include "vir/Types.hpp"
 
 namespace vir {
@@ -63,6 +64,7 @@ struct Program {
   ankerl::unordered_dense::map<LabelID, usize> labels = {};
   // resource construct to the slot that fills it
   ankerl::unordered_dense::map<ValueID, u32> bound = {};
+  QueueTopology topology = {};
 
   Program() = default;
   Program(std::vector<Instr> instrs, std::vector<Variable> vars, ankerl::unordered_dense::map<ValueID, u32> var_slots);

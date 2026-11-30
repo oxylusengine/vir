@@ -121,4 +121,5 @@ auto to_image_layout(Access access) -> VkImageLayout;
 auto to_buffer_usage(Access access) -> VkBufferUsageFlags;
 auto to_image_usage(Access access) -> ImageUsageFlags;
 auto to_string(Access access) -> std::string;
+auto to_string(DomainFlag domain) -> std::string;
 } // namespace vir

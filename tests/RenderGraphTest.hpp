@@ -183,6 +183,23 @@ inline auto compile(const Module& module, ValueID root) -> Program {
   return compiled.has_value() ? std::move(*compiled) : Program{};
 }
 
+// graphics, compute and transfer on queues of their own, each in a family of its own
+inline auto async_topology() -> QueueTopology {
+  auto topology = QueueTopology{};
+  topology.slots[queue_index(DomainFlag::Graphics)] = {.id = static_cast<QueueID>(0), .family = 0};
+  topology.slots[queue_index(DomainFlag::Compute)] = {.id = static_cast<QueueID>(1), .family = 1};
+  topology.slots[queue_index(DomainFlag::Transfer)] = {.id = static_cast<QueueID>(2), .family = 2};
+  return topology;
+}
+
+inline auto compile_on(const Module& module, ValueID root, const QueueTopology& topology) -> Program {
+  auto bindings = PipelineBindings::unchecked();
+  bindings.topology = topology;
+  auto compiled = module.compile(bindings, root);
+  EXPECT_TRUE(compiled.has_value());
+  return compiled.has_value() ? std::move(*compiled) : Program{};
+}
+
 inline auto pipeline(u32 index) -> PipelineID { return static_cast<PipelineID>(index); }
 
 } // namespace vir::tests

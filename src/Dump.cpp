@@ -82,6 +82,10 @@ struct Printer {
     return fmt::format("%{}({})", std::to_underlying(id), resource_name);
   }
 
+  auto domain_suffix(this const Printer&, DomainFlag domain) -> std::string {
+    return domain == DomainFlag::Graphics ? std::string{} : fmt::format(" on {}", to_string(domain));
+  }
+
   auto range(this const Printer&, const Subresource& range) -> std::string {
     if (range.is_whole()) {
       return {};
@@ -228,7 +232,7 @@ struct Printer {
                             : node.image.is_null()              ? "transient"
                                                                 : "imported";
           return fmt::format(
-            "image.{} {} format={} extent={} mips={} layers={} usage={:#x} rests={}",
+            "image.{} {} format={} extent={} mips={} layers={} usage={:#x} rests={}{}",
             kind,
             op(node.name),
             std::to_underlying(node.format),
@@ -236,7 +240,8 @@ struct Printer {
             op(node.level_count),
             op(node.layer_count),
             std::to_underlying(node.usage),
-            op(node.initial_access)
+            op(node.initial_access),
+            node.is_concurrent ? " concurrent" : ""
           );
         } else if constexpr (std::is_same_v<T, ir::View>) {
           return fmt::format("view {}{}", op(node.image), self.range(node.range));
@@ -307,7 +312,12 @@ struct Printer {
           }
 
           constexpr auto KIND = std::is_same_v<T, ir::BeginRendering> ? "begin_rendering" : "begin_compute";
-          return fmt::format("{} {} [{}]", KIND, op(node.name), attachments);
+          auto domain = std::string{};
+          if constexpr (std::is_same_v<T, ir::BeginCompute>) {
+            domain = self.domain_suffix(node.domain);
+          }
+
+          return fmt::format("{} {} [{}]{}", KIND, op(node.name), attachments, domain);
         } else if constexpr (std::is_same_v<T, ir::BindPipeline>) {
           return fmt::format("bind_pipeline #{}", std::to_underlying(node.pipeline));
         } else if constexpr (std::is_same_v<T, ir::SetState>) {
@@ -401,15 +411,34 @@ struct Printer {
 
           return fmt::format("phi [{}]", incoming);
         } else if constexpr (std::is_same_v<T, ir::MemoryBarrier>) {
-          return fmt::format("barrier.memory {} -> {}", op(node.src_access), op(node.dst_access));
-        } else if constexpr (std::is_same_v<T, ir::ImageBarrier>) {
           return fmt::format(
-            "barrier.image {}{} layout {} -> {} access {} -> {}",
+            "barrier.memory {} -> {}{}",
+            op(node.src_access),
+            op(node.dst_access),
+            self.domain_suffix(node.domain)
+          );
+        } else if constexpr (std::is_same_v<T, ir::ImageBarrier>) {
+          auto owner = std::string{};
+          if (node.src_owner != DomainFlag::None || node.dst_owner != DomainFlag::None) {
+            owner = fmt::format(" owner {} -> {}", to_string(node.src_owner), to_string(node.dst_owner));
+          }
+
+          return fmt::format(
+            "barrier.image {}{} layout {} -> {} access {} -> {}{}{}",
             op(node.value),
             self.range(node.range),
             std::to_underlying(node.old_layout),
             std::to_underlying(node.new_layout),
             op(node.src_access),
+            op(node.dst_access),
+            self.domain_suffix(node.domain),
+            owner
+          );
+        } else if constexpr (std::is_same_v<T, ir::QueueSync>) {
+          return fmt::format(
+            "queue.sync {} -> {} access {}",
+            to_string(node.src),
+            to_string(node.dst),
             op(node.dst_access)
           );
         } else {

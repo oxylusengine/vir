@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <ranges>
 #include <tracy/Tracy.hpp>
 
 #include "Stack.hpp"
@@ -20,23 +21,54 @@ namespace vir {
     return std::unexpected(vir_check_result);                                                                          \
   }
 
-static auto wait_for_query_writes(Context& context, CommandQueue& queue, std::unique_lock<std::mutex>& queue_lock)
-  -> std::expected<void, VkResult> {
-  ZoneScoped;
-  while (queue.pending_query_retirement != 0) {
-    const auto ticket = SubmitTicket{context.queue_id(queue.domain), queue.pending_query_retirement};
-    queue_lock.unlock();
-    const auto waited = context.wait(ticket);
-    queue_lock.lock();
-    if (!waited) {
-      return waited;
+constexpr auto QUEUE_DOMAINS = std::array{DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer};
+
+// queues are always locked in context order, so executions sharing queues never wait on each other in a cycle
+struct QueueLocks {
+  std::vector<std::pair<CommandQueue*, std::unique_lock<std::mutex>>> held = {};
+
+  static auto acquire(const Context& context, std::span<CommandQueue* const> queues) -> QueueLocks {
+    auto result = QueueLocks{};
+    for (const auto& queue : context.queues) {
+      if (std::ranges::contains(queues, queue.get())) {
+        result.held.emplace_back(queue.get(), std::unique_lock(queue->submit_mutex));
+      }
     }
-    if (queue.pending_query_retirement == ticket.value) {
-      queue.pending_query_retirement = 0;
+
+    return result;
+  }
+
+  auto wait_for_query_writes(this QueueLocks& self, const Context& context) -> std::expected<void, VkResult> {
+    ZoneScoped;
+    for (;;) {
+      const auto pending = std::ranges::find_if(self.held, [](const auto& entry) {
+        return entry.first->pending_query_retirement != 0;
+      });
+      if (pending == self.held.end()) {
+        return {};
+      }
+
+      auto* queue = pending->first;
+      const auto ticket = SubmitTicket{context.queue_id(queue->domain), queue->pending_query_retirement};
+      for (auto& [held, queue_lock] : std::views::reverse(self.held)) {
+        queue_lock.unlock();
+      }
+
+      const auto waited = context.wait(ticket);
+      for (auto& [held, queue_lock] : self.held) {
+        queue_lock.lock();
+      }
+
+      if (!waited) {
+        return waited;
+      }
+
+      if (queue->pending_query_retirement == ticket.value) {
+        queue->pending_query_retirement = 0;
+      }
     }
   }
-  return {};
-}
+};
 
 auto DeclaredPipeline::bind_point(this const DeclaredPipeline& self) -> VkPipelineBindPoint {
   switch (self.kind) {
@@ -130,9 +162,16 @@ struct SemaphoreSubmit {
   Access access = Access::MemoryRW;
 };
 
+struct QueueWait {
+  usize submit = 0;
+  Access access = Access::MemoryRW;
+};
+
 struct Submit {
   DomainFlag domain = DomainFlag::Graphics;
   std::vector<SemaphoreSubmit> waits = {};
+  // earlier submits of this execution on other queues, their timeline values are known only once submitted
+  std::vector<QueueWait> queue_waits = {};
   std::vector<VkCommandBuffer> command_buffers = {};
   std::vector<SemaphoreSubmit> signals = {};
   bool has_query_writes = false;
@@ -143,6 +182,14 @@ struct PresentInfo {
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
   VkSemaphore semaphore = VK_NULL_HANDLE;
 };
+
+static auto barrier_domain(const IR& ir) -> DomainFlag {
+  if (const auto* image = std::get_if<ir::ImageBarrier>(&ir)) {
+    return image->domain;
+  }
+
+  return std::get<ir::MemoryBarrier>(ir).domain;
+}
 
 static auto label_color(std::string_view name, f32 (&color)[4]) -> void {
   const auto hash = static_cast<u32>(ankerl::unordered_dense::detail::wyhash::hash(name.data(), name.size()));
@@ -192,8 +239,12 @@ struct Execution {
   bool has_pass_zone = false;
   void* pass_data = nullptr;
 
+  QueueTopology topology = {};
+  // the queue whose command buffer is recorded into, the others wait in `parked`
+  DomainFlag active = DomainFlag::Graphics;
   option<CommandBuffer> batch = nullopt;
   Submit current_submit = {};
+  std::array<std::pair<option<CommandBuffer>, Submit>, 3> parked = {};
   std::vector<Submit> submits = {};
   std::vector<PresentInfo> presents = {};
   ankerl::unordered_dense::map<ValueID, PresentInfo> resource_to_swapchain = {};
@@ -329,6 +380,71 @@ struct Execution {
     return self.batch->handle;
   }
 
+  auto switch_to(this Execution& self, DomainFlag domain) -> void {
+    if (domain == self.active) {
+      return;
+    }
+
+    self.parked[queue_index(self.active)] = {std::exchange(self.batch, nullopt), std::move(self.current_submit)};
+    auto& [batch, submit] = self.parked[queue_index(domain)];
+    self.batch = std::exchange(batch, nullopt);
+    self.current_submit = std::exchange(submit, {});
+    self.current_submit.domain = domain;
+    self.active = domain;
+    // bound state belongs to the command buffer just left
+    self.bound_pipeline = VK_NULL_HANDLE;
+    self.bound_descriptors = nullopt;
+    self.recorded_viewports.clear();
+    self.recorded_scissors.clear();
+    self.recorded_push = nullopt;
+  }
+
+  auto has_pending(this const Execution& self) -> bool {
+    return self.batch.has_value() || !self.current_submit.command_buffers.empty() ||
+           !self.current_submit.waits.empty() || !self.current_submit.queue_waits.empty();
+  }
+
+  // the queues in `src` are signalled where they stand, and this queue's next submit waits on them
+  auto queue_sync(this Execution& self, DomainFlag src, DomainFlag dst, Access access)
+    -> std::expected<void, VkResult> {
+    auto waited = std::array<option<usize>, 3>{};
+    for (const auto domain : {DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer}) {
+      if (!intersects(src, domain) || domain == dst) {
+        continue;
+      }
+
+      self.switch_to(domain);
+      if (self.has_pending()) {
+        VIR_TRY(self.flush_submit(nullopt));
+      }
+
+      for (auto index = self.submits.size(); index > 0; index--) {
+        if (self.submits[index - 1].domain == domain) {
+          waited[queue_index(domain)] = index - 1;
+          break;
+        }
+      }
+    }
+
+    self.switch_to(dst);
+    if (std::ranges::none_of(waited, [](const option<usize>& submit) { return submit.has_value(); })) {
+      return {};
+    }
+
+    // the wait covers a whole submit, work recorded before it must not wait as well
+    if (self.batch.has_value() || !self.current_submit.command_buffers.empty()) {
+      VIR_TRY(self.flush_submit(nullopt));
+    }
+
+    for (const auto& submit : waited) {
+      if (submit.has_value()) {
+        self.current_submit.queue_waits.push_back({.submit = *submit, .access = access});
+      }
+    }
+
+    return {};
+  }
+
   // one dependency per run of barriers, split only where image transitions overlap and so must stay ordered
   auto record_barriers(this Execution& self, std::span<const Instr> entries) -> void {
     ZoneScoped;
@@ -374,7 +490,7 @@ struct Execution {
         continue;
       }
 
-      const auto barrier = CommandBuffer::image_barrier_info(
+      auto barrier = CommandBuffer::image_barrier_info(
         root.image.handle,
         self.get<Access>(entry->src_access),
         self.get<Access>(entry->dst_access),
@@ -382,6 +498,11 @@ struct Execution {
         entry->new_layout,
         range
       );
+      if (entry->src_owner != DomainFlag::None && entry->dst_owner != DomainFlag::None) {
+        barrier.srcQueueFamilyIndex = self.topology.family(entry->src_owner);
+        barrier.dstQueueFamilyIndex = self.topology.family(entry->dst_owner);
+      }
+
       // overlapping transitions need separate calls, including views bound through different roots
       const auto overlaps = [&] -> bool {
         for (usize held_index = 0; held_index < image_count; held_index++) {
@@ -418,8 +539,9 @@ struct Execution {
       self.batch = nullopt;
     }
 
+    const auto domain = self.current_submit.domain;
     self.submits.push_back(std::move(self.current_submit));
-    self.current_submit = {};
+    self.current_submit = {.domain = domain};
     return {};
   }
 
@@ -1082,6 +1204,7 @@ auto Execution::execute_one(this Execution& self, const Instr& instruction) -> s
             .samples = node.samples,
             .location = MemoryLocation::GpuOnly,
             .view_formats = node.view_formats,
+            .is_concurrent = node.is_concurrent,
             .name = std::move(name),
           });
           if (!allocated) {
@@ -1806,6 +1929,8 @@ auto Execution::execute_one(this Execution& self, const Instr& instruction) -> s
           self.get<u32>(node.height),
           self.get<u32>(node.depth)
         );
+      } else if constexpr (std::is_same_v<T, ir::QueueSync>) {
+        VIR_TRY(self.queue_sync(node.src, node.dst, self.get<Access>(node.dst_access)));
       }
 
       return {};
@@ -2228,6 +2353,7 @@ auto RenderGraph::pipeline_bindings(this RenderGraph& self) -> PipelineBindings 
 
       return graph->pipelines[index]->bindless->index;
     },
+    .topology = self.context->topology(),
   };
 }
 
@@ -2556,7 +2682,10 @@ auto RenderGraph::destroy_pools(this RenderGraph& self, std::span<const VkDescri
 auto RenderGraph::collect_descriptor_arenas(this RenderGraph& self) -> void {
   auto lock = std::unique_lock(self.retired_mutex);
   std::erase_if(self.retired_arenas, [&](const RetiredDescriptorArena& retired) {
-    if (!self.context->is_complete(retired.ticket)) {
+    const auto is_complete = std::ranges::all_of(retired.tickets, [&](const SubmitTicket& ticket) {
+      return self.context->is_complete(ticket);
+    });
+    if (!is_complete) {
       return false;
     }
 
@@ -2569,41 +2698,81 @@ auto RenderGraph::execute(this RenderGraph& self, const Program& program, FrameA
   -> std::expected<SubmitTicket, VkResult> {
   ZoneScoped;
 
-  auto* queue = self.context->queue(DomainFlag::Graphics);
-  if (!queue) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+  const auto topology = self.context->topology();
+  auto used = DomainFlag::Graphics;
+  for (const auto& instruction : program.instructions) {
+    if (const auto* compute = std::get_if<ir::BeginCompute>(&instruction.ir)) {
+      used |= compute->domain;
+    } else if (const auto* sync = std::get_if<ir::QueueSync>(&instruction.ir)) {
+      used |= sync->src | sync->dst;
+    }
   }
+
+  auto queues = std::array<CommandQueue*, 3>{};
+  for (const auto domain : QUEUE_DOMAINS) {
+    if (!intersects(used, domain)) {
+      continue;
+    }
+
+    const auto is_moved = domain != DomainFlag::Graphics &&
+                          (topology.resolve(domain) != domain ||
+                           topology.family(domain) != program.topology.family(domain));
+    queues[queue_index(domain)] = self.context->queue(domain);
+    if (is_moved || !queues[queue_index(domain)]) {
+      VIR_LOG_ERROR("the program was compiled for a {} queue this context does not have", to_string(domain));
+      return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+    }
+  }
+
   // covers recording and submission, query writers also retire before another submit starts
-  auto queue_lock = std::unique_lock(queue->submit_mutex);
-  VIR_TRY(wait_for_query_writes(*self.context, *queue, queue_lock));
+  auto queue_locks = QueueLocks::acquire(*self.context, queues);
+  VIR_TRY(queue_locks.wait_for_query_writes(*self.context));
   self.collect_descriptor_arenas();
   VIR_TRY(self.construct_pipelines(program.instructions));
 
   auto lock = std::shared_lock(self.pipelines_mutex);
-  auto execution = Execution{.graph = &self, .context = self.context, .program = &program, .allocator = &allocator};
+  auto execution = Execution{
+    .graph = &self,
+    .context = self.context,
+    .program = &program,
+    .allocator = &allocator,
+    .topology = topology,
+  };
   VIR_TRY(execution.reset());
   execution.prepare_descriptor_pools();
 
-  const auto retire = [&](SubmitTicket ticket) {
+  const auto retire = [&](const std::array<SubmitTicket, 3>& reached) {
     if (execution.pools.empty()) {
       return;
     }
 
+    auto tickets = std::vector<SubmitTicket>{};
+    for (const auto& ticket : reached) {
+      if (ticket.value != 0) {
+        tickets.push_back(ticket);
+      }
+    }
+
     auto retired_lock = std::unique_lock(self.retired_mutex);
-    self.retired_arenas.push_back({.pools = std::move(execution.pools), .ticket = ticket});
+    self.retired_arenas.push_back({.pools = std::move(execution.pools), .tickets = std::move(tickets)});
   };
 
   auto block = option<LabelID>{};
   auto arrived_from = option<LabelID>{};
+  auto is_in_pass = false;
   const auto& instructions = program.instructions;
   for (usize pc = 0; pc < instructions.size();) {
     const auto& instruction = instructions[pc];
 
     if (is_barrier(instruction.ir)) {
+      // each queue's barriers go into its own command buffer
+      const auto domain = barrier_domain(instruction.ir);
       const auto start = pc;
-      while (pc < instructions.size() && is_barrier(instructions[pc].ir)) {
+      while (pc < instructions.size() && is_barrier(instructions[pc].ir) &&
+             barrier_domain(instructions[pc].ir) == domain) {
         pc++;
       }
+      execution.switch_to(domain);
       if (auto ready = execution.ensure_batch(); !ready) {
         retire({});
         return std::unexpected(ready.error());
@@ -2647,133 +2816,229 @@ auto RenderGraph::execute(this RenderGraph& self, const Program& program, FrameA
       }
 
       execution.forward(instruction.id, chosen->first);
-    } else if (auto executed = execution.execute_one(instruction); !executed) {
-      retire({});
-      return std::unexpected(executed.error());
+    } else {
+      if (const auto* compute = std::get_if<ir::BeginCompute>(&instruction.ir)) {
+        execution.switch_to(compute->domain);
+        is_in_pass = true;
+      } else if (opens_region(instruction.ir)) {
+        execution.switch_to(DomainFlag::Graphics);
+        is_in_pass = true;
+      } else if (
+        !is_in_pass && !std::holds_alternative<ir::QueueSync>(instruction.ir) &&
+        intersects(side_effects(instruction.ir), SideEffect::Command | SideEffect::External)
+      ) {
+        execution.switch_to(DomainFlag::Graphics);
+      }
+
+      if (closes_region(instruction.ir)) {
+        is_in_pass = false;
+      }
+
+      if (auto executed = execution.execute_one(instruction); !executed) {
+        retire({});
+        return std::unexpected(executed.error());
+      }
     }
 
     pc += 1;
   }
 
-  if (
-    execution.batch.has_value() || !execution.current_submit.command_buffers.empty() ||
-    !execution.current_submit.waits.empty()
-  ) {
+  // async queues first, so graphics is the last to be closed and the one the join lands on
+  for (const auto domain : {DomainFlag::Compute, DomainFlag::Transfer, DomainFlag::Graphics}) {
+    if (!intersects(used, domain)) {
+      continue;
+    }
+
+    execution.switch_to(domain);
+    if (!execution.has_pending()) {
+      continue;
+    }
+
     if (auto flushed = execution.flush_submit(nullopt); !flushed) {
       retire({});
       return std::unexpected(flushed.error());
     }
   }
 
-  auto ticket = SubmitTicket{};
-  {
-    for (const auto& submit : execution.submits) {
-      if (queue->pending_query_retirement != 0) {
-        // another waiter can resume and construct pipelines while the queue lock is released
-        lock.unlock();
-        const auto waited = wait_for_query_writes(*self.context, *queue, queue_lock);
-        lock.lock();
-        if (!waited) {
-          allocator.add_timeline_wait(ticket);
-          retire(ticket);
-          return std::unexpected(waited.error());
-        }
+  // the returned graphics ticket stands for the whole execution
+  auto join = Submit{.domain = DomainFlag::Graphics};
+  for (const auto domain : {DomainFlag::Compute, DomainFlag::Transfer}) {
+    for (auto index = execution.submits.size(); index > 0; index--) {
+      if (execution.submits[index - 1].domain == domain) {
+        join.queue_waits.push_back({.submit = index - 1, .access = Access::MemoryRW});
+        break;
       }
-      auto stack = ScopedStack{};
-      auto waits = stack.alloc<VkSemaphoreSubmitInfo>(submit.waits.size());
-      auto command_buffers = stack.alloc<VkCommandBufferSubmitInfo>(submit.command_buffers.size());
-      auto signals = stack.alloc<VkSemaphoreSubmitInfo>(submit.signals.size() + 1);
-      const auto to_info = [](const SemaphoreSubmit& semaphore) {
-        return VkSemaphoreSubmitInfo{
-          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-          .pNext = nullptr,
-          .semaphore = semaphore.semaphore,
-          .value = semaphore.value,
-          .stageMask = to_stage_flags(semaphore.access),
-          .deviceIndex = 0,
-        };
-      };
-
-      for (usize index = 0; index < submit.waits.size(); index++) {
-        waits[index] = to_info(submit.waits[index]);
-      }
-
-      for (usize index = 0; index < submit.command_buffers.size(); index++) {
-        command_buffers[index] = {
-          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-          .pNext = nullptr,
-          .commandBuffer = submit.command_buffers[index],
-          .deviceMask = 0,
-        };
-      }
-
-      for (usize index = 0; index < submit.signals.size(); index++) {
-        signals[index] = to_info(submit.signals[index]);
-      }
-
-      queue->timeline_value += 1;
-      const auto submitted = SubmitTicket{
-        .queue = self.context->queue_id(DomainFlag::Graphics),
-        .value = queue->timeline_value
-      };
-      signals.back() = to_info({.semaphore = queue->timeline, .value = submitted.value, .access = Access::MemoryRW});
-
-      const auto submit_info = VkSubmitInfo2{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .pNext = nullptr,
-        .flags = 0,
-        .waitSemaphoreInfoCount = static_cast<u32>(waits.size()),
-        .pWaitSemaphoreInfos = waits.data(),
-        .commandBufferInfoCount = static_cast<u32>(command_buffers.size()),
-        .pCommandBufferInfos = command_buffers.data(),
-        .signalSemaphoreInfoCount = static_cast<u32>(signals.size()),
-        .pSignalSemaphoreInfos = signals.data(),
-      };
-      if (
-        const auto result = self.context->fn.vkQueueSubmit2(queue->handle, 1, &submit_info, VK_NULL_HANDLE);
-        result != VK_SUCCESS
-      ) {
-        // the timeline value is spent, nothing signals it now, so later tickets would never complete
-        queue->timeline_value -= 1;
-        allocator.add_timeline_wait(ticket);
-        retire(ticket);
-        return std::unexpected(result);
-      }
-      ticket = submitted;
-      if (submit.has_query_writes) {
-        // gpu validation retires queries with command buffer -> queue locks, while a later submit
-        // takes queue -> command buffer locks, so the next submit waits outside our queue lock
-        queue->pending_query_retirement = ticket.value;
-      }
-    }
-
-    allocator.add_timeline_wait(ticket);
-    retire(ticket);
-
-    auto present_result = VK_SUCCESS;
-    for (const auto& present : execution.presents) {
-      const auto present_info = VkPresentInfoKHR{
-        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = nullptr,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &present.semaphore,
-        .swapchainCount = 1,
-        .pSwapchains = &present.swapchain,
-        .pImageIndices = &present.image_index,
-        .pResults = nullptr,
-      };
-      const auto result = self.context->fn.vkQueuePresentKHR(queue->handle, &present_info);
-      if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-        present_result = result;
-      }
-    }
-
-    if (present_result != VK_SUCCESS) {
-      return std::unexpected(present_result);
     }
   }
 
-  return ticket;
+  if (!join.queue_waits.empty()) {
+    execution.submits.push_back(std::move(join));
+  }
+
+  // executions stay ordered across queues, each queue's first submit waits on where the others stood
+  auto start_values = std::array<u64, 3>{};
+  for (const auto domain : QUEUE_DOMAINS) {
+    if (const auto* queue = queues[queue_index(domain)]) {
+      start_values[queue_index(domain)] = queue->timeline_value;
+    }
+  }
+
+  auto reached = std::array<SubmitTicket, 3>{};
+  const auto fail = [&](VkResult result) -> std::expected<SubmitTicket, VkResult> {
+    for (const auto& ticket : reached) {
+      allocator.add_timeline_wait(ticket);
+    }
+
+    retire(reached);
+    return std::unexpected(result);
+  };
+
+  auto is_first = std::array<bool, 3>{true, true, true};
+  auto values = std::vector<u64>(execution.submits.size(), 0);
+  for (usize submit_index = 0; submit_index < execution.submits.size(); submit_index++) {
+    const auto& submit = execution.submits[submit_index];
+    const auto slot = queue_index(submit.domain);
+    auto* queue = queues[slot];
+    if (queue->pending_query_retirement != 0) {
+      // another waiter can resume and construct pipelines while the queue locks are released
+      lock.unlock();
+      const auto waited = queue_locks.wait_for_query_writes(*self.context);
+      lock.lock();
+      if (!waited) {
+        return fail(waited.error());
+      }
+    }
+
+    auto joined = std::array<option<SemaphoreSubmit>, 3>{};
+    if (std::exchange(is_first[slot], false)) {
+      for (const auto domain : QUEUE_DOMAINS) {
+        const auto other = queue_index(domain);
+        if (other != slot && queues[other] && start_values[other] != 0) {
+          joined[other] = SemaphoreSubmit{
+            .semaphore = queues[other]->timeline,
+            .value = start_values[other],
+            .access = Access::MemoryRW,
+          };
+        }
+      }
+    }
+
+    const auto joined_count = static_cast<usize>(std::ranges::count_if(joined, [](const auto& wait) {
+      return wait.has_value();
+    }));
+    auto stack = ScopedStack{};
+    auto waits = stack.alloc<VkSemaphoreSubmitInfo>(submit.waits.size() + submit.queue_waits.size() + joined_count);
+    auto command_buffers = stack.alloc<VkCommandBufferSubmitInfo>(submit.command_buffers.size());
+    auto signals = stack.alloc<VkSemaphoreSubmitInfo>(submit.signals.size() + 1);
+    const auto to_info = [](const SemaphoreSubmit& semaphore) {
+      return VkSemaphoreSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .semaphore = semaphore.semaphore,
+        .value = semaphore.value,
+        .stageMask = to_stage_flags(semaphore.access),
+        .deviceIndex = 0,
+      };
+    };
+
+    auto wait_count = 0_sz;
+    for (const auto& wait : submit.waits) {
+      waits[wait_count++] = to_info(wait);
+    }
+
+    for (const auto& wait : submit.queue_waits) {
+      const auto& waited = execution.submits[wait.submit];
+      waits[wait_count++] = to_info({
+        .semaphore = queues[queue_index(waited.domain)]->timeline,
+        .value = values[wait.submit],
+        .access = wait.access,
+      });
+    }
+
+    for (const auto& wait : joined) {
+      if (wait.has_value()) {
+        waits[wait_count++] = to_info(*wait);
+      }
+    }
+
+    for (usize index = 0; index < submit.command_buffers.size(); index++) {
+      command_buffers[index] = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .pNext = nullptr,
+        .commandBuffer = submit.command_buffers[index],
+        .deviceMask = 0,
+      };
+    }
+
+    for (usize index = 0; index < submit.signals.size(); index++) {
+      signals[index] = to_info(submit.signals[index]);
+    }
+
+    queue->timeline_value += 1;
+    const auto submitted = SubmitTicket{.queue = self.context->queue_id(submit.domain), .value = queue->timeline_value};
+    signals.back() = to_info({.semaphore = queue->timeline, .value = submitted.value, .access = Access::MemoryRW});
+
+    const auto submit_info = VkSubmitInfo2{
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .pNext = nullptr,
+      .flags = 0,
+      .waitSemaphoreInfoCount = static_cast<u32>(waits.size()),
+      .pWaitSemaphoreInfos = waits.data(),
+      .commandBufferInfoCount = static_cast<u32>(command_buffers.size()),
+      .pCommandBufferInfos = command_buffers.data(),
+      .signalSemaphoreInfoCount = static_cast<u32>(signals.size()),
+      .pSignalSemaphoreInfos = signals.data(),
+    };
+    if (
+      const auto result = self.context->fn.vkQueueSubmit2(queue->handle, 1, &submit_info, VK_NULL_HANDLE);
+      result != VK_SUCCESS
+    ) {
+      // the timeline value is spent, nothing signals it now, so later tickets would never complete
+      queue->timeline_value -= 1;
+      return fail(result);
+    }
+
+    values[submit_index] = submitted.value;
+    reached[slot] = submitted;
+    if (submit.has_query_writes) {
+      // gpu validation retires queries with command buffer -> queue locks, while a later submit
+      // takes queue -> command buffer locks, so the next submit waits outside our queue lock
+      queue->pending_query_retirement = submitted.value;
+    }
+  }
+
+  for (const auto& ticket : reached) {
+    allocator.add_timeline_wait(ticket);
+  }
+
+  retire(reached);
+
+  auto present_result = VK_SUCCESS;
+  for (const auto& present : execution.presents) {
+    const auto present_info = VkPresentInfoKHR{
+      .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+      .pNext = nullptr,
+      .waitSemaphoreCount = 1,
+      .pWaitSemaphores = &present.semaphore,
+      .swapchainCount = 1,
+      .pSwapchains = &present.swapchain,
+      .pImageIndices = &present.image_index,
+      .pResults = nullptr,
+    };
+    const auto result = self.context->fn.vkQueuePresentKHR(
+      queues[queue_index(DomainFlag::Graphics)]->handle,
+      &present_info
+    );
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+      present_result = result;
+    }
+  }
+
+  if (present_result != VK_SUCCESS) {
+    return std::unexpected(present_result);
+  }
+
+  return reached[queue_index(DomainFlag::Graphics)];
 }
 
 auto RenderGraph::execute_blocking(this RenderGraph& self, const Program& program) -> std::expected<void, VkResult> {

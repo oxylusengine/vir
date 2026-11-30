@@ -286,6 +286,34 @@ auto Context::queue_id(this const Context& self, DomainFlag domain) -> QueueID {
   return QueueID::Invalid;
 }
 
+auto Context::queue_for(this const Context& self, DomainFlag domain) -> CommandQueue* {
+  if (auto* found = self.queue(domain)) {
+    return found;
+  }
+
+  return self.queue(DomainFlag::Graphics);
+}
+
+auto Context::topology(this const Context& self) -> QueueTopology {
+  auto result = QueueTopology{};
+  for (const auto domain : {DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer}) {
+    const auto* found = self.queue(domain);
+    if (!found) {
+      continue;
+    }
+
+    // a second queue from the graphics family is the same VkQueue, submitting to it under another lock would race
+    const auto* graphics = self.queue(DomainFlag::Graphics);
+    const auto is_graphics_queue = graphics && graphics->handle == found->handle;
+    result.slots[queue_index(domain)] = {
+      .id = self.queue_id(is_graphics_queue ? DomainFlag::Graphics : domain),
+      .family = found->family_index,
+    };
+  }
+
+  return result;
+}
+
 auto Context::wait(this const Context& self, SubmitTicket ticket) -> std::expected<void, VkResult> {
   if (ticket.value == 0) {
     return {};

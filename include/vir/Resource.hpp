@@ -73,6 +73,7 @@ struct ImageInfo {
   MemoryLocation location = MemoryLocation::GpuOnly;
   // extra formats a mutable-format image may be viewed as
   std::vector<Format> view_formats = {};
+  bool is_concurrent = false;
   std::string name = {};
 
   static auto color_target(Extent2D extent, Format format) -> ImageInfo;

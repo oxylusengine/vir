@@ -476,4 +476,27 @@ auto to_string(Access access) -> std::string {
 
   return result;
 }
+
+auto to_string(DomainFlag domain) -> std::string {
+  constexpr auto NAMES = std::array{
+    std::pair{DomainFlag::Host, "host"},
+    std::pair{DomainFlag::Present, "present"},
+    std::pair{DomainFlag::Graphics, "graphics"},
+    std::pair{DomainFlag::Compute, "compute"},
+    std::pair{DomainFlag::Transfer, "transfer"},
+  };
+
+  auto result = std::string{};
+  for (const auto& [flag, name] : NAMES) {
+    if (contains(domain, flag)) {
+      if (!result.empty()) {
+        result += '|';
+      }
+
+      result += name;
+    }
+  }
+
+  return result.empty() ? "none" : result;
+}
 } // namespace vir

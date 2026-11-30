@@ -30,6 +30,7 @@ struct ScheduleUnit {
   usize first = 0;
   usize last = 0;
   ScheduleKind kind = ScheduleKind::Value;
+  DomainFlag queue = DomainFlag::Graphics;
   bool is_host = false;
   bool is_fence = false;
   u32 batch = 0;
@@ -62,6 +63,14 @@ static auto is_pinned(const IR& ir) -> bool { return is_global(ir) || contains(s
 
 static auto is_command(SideEffect effects) -> bool {
   return intersects(effects, SideEffect::Command | SideEffect::External);
+}
+
+static auto queue_of(const IR& ir) -> DomainFlag {
+  if (const auto* compute = std::get_if<ir::BeginCompute>(&ir)) {
+    return compute->domain;
+  }
+
+  return DomainFlag::Graphics;
 }
 
 // every instruction between a begin and its end has to belong to the pass, which is what a unit can move as one
@@ -98,6 +107,7 @@ static auto build_units(std::span<const Instr> run, std::vector<ScheduleUnit>& u
       }
 
       unit.kind = std::holds_alternative<ir::BeginCompute>(ir) ? ScheduleKind::Compute : ScheduleKind::Graphics;
+      unit.queue = queue_of(ir);
     } else if (is_command(effects)) {
       unit.kind = ScheduleKind::Transfer;
     }
@@ -114,11 +124,14 @@ static auto build_units(std::span<const Instr> run, std::vector<ScheduleUnit>& u
 }
 
 static auto skip_run(
-  std::span<Instr> run, std::vector<Instr>& result, ankerl::unordered_dense::map<ValueID, u32>& batches, u32& next_batch
+  std::span<Instr> run,
+  std::vector<Instr>& result,
+  ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches,
+  u32& next_batch
 ) -> void {
   for (auto& node : run) {
     if (is_command(side_effects(node.ir))) {
-      batches.insert_or_assign(node.id, next_batch++);
+      batches.insert_or_assign(node.id, ScheduledBatch{.index = next_batch++, .queue = queue_of(node.ir)});
     }
 
     result.push_back(std::move(node));
@@ -130,7 +143,7 @@ static auto schedule_run(
   const ankerl::unordered_dense::map<ValueID, Access>& access_values,
   std::span<Instr> run,
   std::vector<Instr>& result,
-  ankerl::unordered_dense::map<ValueID, u32>& batches,
+  ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches,
   u32& next_batch
 ) -> void {
   ZoneScoped;
@@ -303,8 +316,9 @@ static auto schedule_run(
   }
 
   auto ready = std::vector<usize>{};
-  // carried across batches so a batch opens with the kind the previous one ended on
+  // carried across batches so a batch opens with the kind and queue the previous one ended on
   auto last_kind = ScheduleKind::Value;
+  auto last_queue = DomainFlag::Graphics;
   for (usize batch = 0; batch <= max_batch; batch++) {
     ready.clear();
     for (const auto unit_index : batch_units[batch]) {
@@ -323,7 +337,21 @@ static auto schedule_run(
       }
 
       for (auto it = ready.begin(); it != ready.end() && pick == ready.end(); ++it) {
-        if (units[*it].kind == last_kind) {
+        if (units[*it].kind == last_kind && units[*it].queue == last_queue) {
+          pick = it;
+        }
+      }
+
+      // a queue's units stay together so each queue's batch opens with one run of barriers
+      for (auto it = ready.begin(); it != ready.end() && pick == ready.end(); ++it) {
+        if (units[*it].queue == last_queue) {
+          pick = it;
+        }
+      }
+
+      // async work is recorded first so its submission splits off before graphics waits on it
+      for (auto it = ready.begin(); it != ready.end() && pick == ready.end(); ++it) {
+        if (units[*it].queue != DomainFlag::Graphics) {
           pick = it;
         }
       }
@@ -337,7 +365,11 @@ static auto schedule_run(
       const auto& unit = units[unit_index];
       if (unit.kind != ScheduleKind::Value) {
         last_kind = unit.kind;
-        batches.insert_or_assign(run[unit.first].id, next_batch + static_cast<u32>(batch));
+        last_queue = unit.queue;
+        batches.insert_or_assign(
+          run[unit.first].id,
+          ScheduledBatch{.index = next_batch + static_cast<u32>(batch), .queue = unit.queue}
+        );
       }
 
       for (auto at = unit.first; at <= unit.last; at++) {
@@ -357,7 +389,7 @@ static auto schedule_run(
 }
 
 auto Module::schedule_passes(
-  this const Module& self, std::vector<Instr> nodes, ankerl::unordered_dense::map<ValueID, u32>& batches
+  this const Module& self, std::vector<Instr> nodes, ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches
 ) -> std::vector<Instr> {
   ZoneScoped;
 

@@ -250,7 +250,11 @@ static auto barrier_runs(std::span<const Instr> nodes) -> std::vector<std::vecto
 
   for (usize index = 0; index < nodes.size(); index++) {
     const auto& ir = nodes[index].ir;
-    if (std::holds_alternative<ir::MemoryBarrier>(ir)) {
+    if (const auto* memory = std::get_if<ir::MemoryBarrier>(&ir)) {
+      if (!run.empty() && std::get<ir::MemoryBarrier>(nodes[run.front()].ir).domain != memory->domain) {
+        close();
+      }
+
       run.push_back(index);
     } else if (std::holds_alternative<ir::ImageBarrier>(ir) || !intersects(side_effects(ir), SideEffect::Observable)) {
       continue;
@@ -328,8 +332,10 @@ auto fold_barriers(std::vector<Instr> nodes, u32& next_id) -> std::vector<Instr>
 
     const auto src_access = constant_for(folded->src);
     const auto dst_access = constant_for(folded->dst);
+    const auto domain = std::get<ir::MemoryBarrier>(nodes[index].ir).domain;
     result.push_back(
-      {.id = nodes[index].id, .ir = ir::MemoryBarrier{.src_access = src_access, .dst_access = dst_access}}
+      {.id = nodes[index].id,
+       .ir = ir::MemoryBarrier{.src_access = src_access, .dst_access = dst_access, .domain = domain}}
     );
   }
 
@@ -371,8 +377,9 @@ auto normalize_barriers(std::vector<Instr> nodes) -> std::vector<Instr> {
       const auto same_transition = [&](const Instr& held) -> bool {
         const auto& other = std::get<ir::ImageBarrier>(held.ir);
         return other.value == image->value && other.old_layout == image->old_layout &&
-               other.new_layout == image->new_layout && same_access(other.src_access, image->src_access) &&
-               same_access(other.dst_access, image->dst_access);
+               other.new_layout == image->new_layout && other.domain == image->domain &&
+               other.src_owner == image->src_owner && other.dst_owner == image->dst_owner &&
+               same_access(other.src_access, image->src_access) && same_access(other.dst_access, image->dst_access);
       };
       auto held_images = std::span(result).subspan(independent);
       if (std::ranges::any_of(held_images, [&](const Instr& held) -> bool {
@@ -394,6 +401,7 @@ auto normalize_barriers(std::vector<Instr> nodes) -> std::vector<Instr> {
           const auto& other = std::get<ir::ImageBarrier>(result[second].ir);
           if (
             held.value == other.value && held.old_layout == other.old_layout && held.new_layout == other.new_layout &&
+            held.domain == other.domain && held.src_owner == other.src_owner && held.dst_owner == other.dst_owner &&
             same_access(held.src_access, other.src_access) && same_access(held.dst_access, other.dst_access) &&
             merge_barrier_ranges(held.range, other.range)
           ) {
@@ -415,10 +423,25 @@ struct BarrierScope {
   ValueID root = ValueID::Invalid;
 };
 
+static auto is_ownership_transfer(const IR& ir) -> bool {
+  const auto* image = std::get_if<ir::ImageBarrier>(&ir);
+  return image && (image->src_owner != DomainFlag::None || image->dst_owner != DomainFlag::None);
+}
+
+static auto barrier_domain(const IR& ir) -> DomainFlag {
+  if (const auto* image = std::get_if<ir::ImageBarrier>(&ir)) {
+    return image->domain;
+  }
+
+  return std::get<ir::MemoryBarrier>(ir).domain;
+}
+
+// a release has to stay ahead of the queue wait that hands its image over, and the acquire behind it
 static auto is_fixed(const IR& ir) -> bool {
   // moving a barrier above a pass would make the pass wait on the barrier's source
   const auto fixed = SideEffect::Control | SideEffect::External | SideEffect::Host;
-  return intersects(side_effects(ir), fixed) || opens_region(ir) || closes_region(ir);
+  return intersects(side_effects(ir), fixed) || opens_region(ir) || closes_region(ir) ||
+         std::holds_alternative<ir::QueueSync>(ir) || is_ownership_transfer(ir);
 }
 
 static auto barrier_scope(const Module& module, const IR& ir) -> option<BarrierScope> {
@@ -480,6 +503,11 @@ auto Module::schedule_barriers(this const Module& self, std::vector<Instr> nodes
       continue;
     }
 
+    if (is_ownership_transfer(node.ir)) {
+      result.push_back(std::move(node));
+      continue;
+    }
+
     operands.clear();
     visit_operands(node.ir, [&](ValueID operand) { operands.push_back(operand); });
 
@@ -495,16 +523,27 @@ auto Module::schedule_barriers(this const Module& self, std::vector<Instr> nodes
       }
     }
 
+    // a run is recorded into one queue's command buffer, so a barrier joins only a run of its own queue
+    const auto domain = barrier_domain(node.ir);
     auto at = result.size();
     for (auto index = after; index < result.size(); index++) {
-      if (is_barrier(result[index].ir)) {
-        at = index;
-        while (at < result.size() && is_barrier(result[at].ir)) {
-          at += 1;
-        }
+      if (!is_barrier(result[index].ir)) {
+        continue;
+      }
 
+      auto end = index;
+      auto is_joinable = true;
+      while (end < result.size() && is_barrier(result[end].ir)) {
+        is_joinable &= barrier_domain(result[end].ir) == domain && !is_ownership_transfer(result[end].ir);
+        end += 1;
+      }
+
+      if (is_joinable) {
+        at = end;
         break;
       }
+
+      index = end;
     }
 
     result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), std::move(node));

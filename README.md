@@ -120,6 +120,46 @@ const auto [placed] = module.begin_compute({{instances, vir::Access::ComputeWrit
                         .end_compute();
 ```
 
+### Async compute
+
+A compute pass can run on a dedicated compute queue. Mark it with `with_domain`:
+
+```cpp
+const auto [occlusion] = module.begin_compute({{depth, vir::Access::ComputeSampled}, {ao, vir::Access::ComputeWrite}})
+                           .with_domain(vir::DomainFlag::Compute)
+                           .bind_compute_pipeline(ssao)
+                           .dispatch_invocations(width, height, 1)
+                           .end_compute();
+```
+
+What the graph does with the hint:
+
+- **Placement.** A module compiles for the queues in its `PipelineBindings`.
+  `RenderGraph::pipeline_bindings()` takes them from the context. If the context has no compute
+  queue, the pass stays on graphics and the program is the same as without the hint. Rendering
+  passes, standalone transfers and presents always run on graphics.
+- **Synchronization.** Where a resource passes from one queue to another, the graph inserts a
+  timeline-semaphore wait. Each queue's barriers go into its own command buffers.
+- **Images across families.**
+  - Transient images that cross between queue families are created `VK_SHARING_MODE_CONCURRENT`.
+  - Imported images keep their sharing mode. They get release/acquire ownership transfers, and they
+    are handed back to the graphics family by the end of the program.
+  - An imported image whose owning family depends on which branch ran fails to compile.
+- **Buffers.** They are already created concurrent when more than one family exists.
+- **Imported buffers.** A buffer created outside `vir` must also be concurrent if more than one
+  queue uses it.
+
+Executions stay ordered across queues:
+
+- The first submit on each queue waits for where the other queues stood when the execution began.
+- An execution that used the compute queue ends with a graphics submit that waits for the compute
+  work, and the returned ticket points at that submit.
+
+Async work therefore overlaps graphics work inside one execution, not across frames.
+
+A resource read on two queues is handed from one queue to the other, so those reads run one after
+the other.
+
 ## Variables and programs
 
 Anything that changes between executions is a variable. Declare it while recording, compile once,
@@ -157,6 +197,9 @@ auto context = vir::Context::create({
   .get_instance_proc_addr = vkGetInstanceProcAddr,
 });
 (*context)->create_command_queue(graphics_family, vir::DomainFlag::Graphics);
+// optional, passes marked `with_domain(vir::DomainFlag::Compute)` run here, a queue from the graphics
+// family is the graphics queue itself and leaves them on graphics
+(*context)->create_command_queue(compute_family, vir::DomainFlag::Compute);
 
 auto persistent = vir::PersistentAllocator(**context);
 auto graph = vir::RenderGraph(**context, persistent);

@@ -963,6 +963,26 @@ auto Module::with_name(this Module& self, std::string_view name) -> Module& {
   return self;
 }
 
+auto Module::with_domain(this Module& self, DomainFlag domain) -> Module& {
+  if (!self.ongoing_pass.has_value()) {
+    VIR_LOG_ERROR("no pass is open to place on a queue, the domain is dropped");
+    return self;
+  }
+
+  if (self.ongoing_pass->kind == PassKind::Rendering) {
+    VIR_LOG_ERROR("rendering passes always run on the graphics queue, the domain is ignored");
+    return self;
+  }
+
+  if (domain != DomainFlag::Graphics && domain != DomainFlag::Compute && domain != DomainFlag::Transfer) {
+    VIR_LOG_ERROR("a pass runs on exactly one of the graphics, compute or transfer queues, the domain is ignored");
+    return self;
+  }
+
+  std::get<ir::BeginCompute>(self.instructions[index_of(self.ongoing_pass->begin)]).domain = domain;
+  return self;
+}
+
 auto Module::push_constant_bytes(this Module& self, u32 offset, std::span<const u8> data) -> Module& {
   return self.pass_state("push constants", state::Push{.offset = offset, .data = {data.begin(), data.end()}});
 }

@@ -320,7 +320,9 @@ auto side_effects(const IR& ir) -> SideEffect {
         std::is_same_v<T, ir::Branch> || std::is_same_v<T, ir::BranchConditional> || std::is_same_v<T, ir::Return>
       ) {
         return SideEffect::Control | SideEffect::Terminator;
-      } else if constexpr (std::is_same_v<T, ir::MemoryBarrier> || std::is_same_v<T, ir::ImageBarrier>) {
+      } else if constexpr (
+        std::is_same_v<T, ir::MemoryBarrier> || std::is_same_v<T, ir::ImageBarrier> || std::is_same_v<T, ir::QueueSync>
+      ) {
         return SideEffect::Sync | SideEffect::Command;
       } else {
         static_assert(sizeof(T) == 0, "every instruction needs its side effects spelled out");

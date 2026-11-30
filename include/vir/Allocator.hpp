@@ -116,6 +116,7 @@ struct ImageCacheKey {
   Samples samples = Samples::e1;
   MemoryLocation location = MemoryLocation::GpuOnly;
   std::vector<Format> view_formats = {};
+  bool is_concurrent = false;
 
   static auto from(const ImageInfo& info) -> ImageCacheKey;
   auto operator==(const ImageCacheKey& other) const -> bool;

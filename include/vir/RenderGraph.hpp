@@ -166,7 +166,7 @@ struct Recorder {
 
 struct RetiredDescriptorArena {
   std::vector<VkDescriptorPool> pools = {};
-  SubmitTicket ticket = {};
+  std::vector<SubmitTicket> tickets = {};
 };
 
 struct RenderGraph {

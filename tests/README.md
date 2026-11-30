@@ -41,6 +41,10 @@ The suites cover the extensions required before integration:
   command pools per thread and queue family. Tests exercise concurrent executions, submission failure and
   retirement through stub Vulkan calls.
 - An explicit public `vulkan-headers` dependency and private VMA dependency.
+- Async compute: queue placement through the compiled topology, the graphics fallback, queue waits and
+  ownership transfers between families, concurrent transient images, and multi-queue submission. That
+  includes per-queue timelines, the closing graphics join, ordering between executions, and rollback when a
+  submit fails.
 
 ## Ownership during execution
 

@@ -853,4 +853,106 @@ TEST(RenderGraphModulePort, AReadAfterAWriteInsideOneArmStillWaitsAfterTheJoin) 
   ) << compiled.dump();
 }
 
+static auto compute_pass_on(DomainFlag domain) -> DomainFlag {
+  auto module = Module{};
+  const auto target = module.transient_image(untyped_info());
+  const auto end = module.begin_compute({{target, Access::ComputeWrite}})
+                     .with_domain(domain)
+                     .bind_compute_pipeline(pipeline(0))
+                     .dispatch(1_u32, 1_u32, 1_u32)
+                     .end_compute()[0];
+  const auto compiled = compile_on(module, end, async_topology());
+  const auto passes = find_all<ir::BeginCompute>(compiled);
+  EXPECT_EQ(passes.size(), 1u);
+  return passes.empty() ? DomainFlag::None : passes[0]->domain;
+}
+
+TEST(RenderGraphModulePort, AComputePassRecordsTheDomainItWasPlacedOn) {
+  EXPECT_EQ(compute_pass_on(DomainFlag::Compute), DomainFlag::Compute);
+  EXPECT_EQ(compute_pass_on(DomainFlag::Transfer), DomainFlag::Transfer);
+  EXPECT_EQ(compute_pass_on(DomainFlag::Graphics), DomainFlag::Graphics);
+}
+
+TEST(RenderGraphModulePort, AComputePassDefaultsToTheGraphicsDomain) {
+  auto module = Module{};
+  const auto target = module.transient_image(untyped_info());
+  const auto end = module.begin_compute({{target, Access::ComputeWrite}})
+                     .bind_compute_pipeline(pipeline(0))
+                     .dispatch(1_u32, 1_u32, 1_u32)
+                     .end_compute()[0];
+  const auto compiled = compile(module, end);
+  const auto passes = find_all<ir::BeginCompute>(compiled);
+  ASSERT_EQ(passes.size(), 1u);
+  EXPECT_EQ(passes[0]->domain, DomainFlag::Graphics);
+  EXPECT_EQ(compiled.dump().find(" on "), std::string::npos);
+}
+
+TEST(RenderGraphModulePort, AnInvalidPassDomainLeavesTheComputePassOnGraphics) {
+  for (const auto domain : {
+         DomainFlag::None,
+         DomainFlag::Host,
+         DomainFlag::Present,
+         DomainFlag::Compute | DomainFlag::Transfer,
+         DomainFlag::Graphics | DomainFlag::Compute,
+       }) {
+    EXPECT_EQ(compute_pass_on(domain), DomainFlag::Graphics);
+  }
+}
+
+TEST(RenderGraphModulePort, ARenderingPassIgnoresItsDomain) {
+  auto module = Module{};
+  const auto target = module.transient_image(transient_info());
+  const auto end = module.begin_rendering({{target, Access::ColorRW}})
+                     .with_domain(DomainFlag::Compute)
+                     .bind_graphics_pipeline(pipeline(3))
+                     .draw(3_u32, 1_u32)
+                     .end_rendering()[0];
+  const auto compiled = compile(module, end);
+  EXPECT_EQ(find_all<ir::BeginRendering>(compiled).size(), 1u);
+  EXPECT_EQ(compiled.dump().find(" on "), std::string::npos);
+}
+
+TEST(RenderGraphModulePort, ADomainWithNoOpenPassIsDropped) {
+  auto module = Module{};
+  module.with_domain(DomainFlag::Compute);
+  EXPECT_FALSE(module.ongoing_pass.has_value());
+}
+
+TEST(RenderGraphModulePort, ADumpNamesAPassPlacedOnAnotherQueue) {
+  auto module = Module{};
+  const auto target = module.transient_image(untyped_info());
+  const auto end = module.begin_compute({{target, Access::ComputeWrite}})
+                     .with_domain(DomainFlag::Compute)
+                     .bind_compute_pipeline(pipeline(0))
+                     .dispatch(1_u32, 1_u32, 1_u32)
+                     .end_compute()[0];
+  EXPECT_NE(compile_on(module, end, async_topology()).dump().find("] on compute"), std::string::npos);
+  EXPECT_EQ(compile(module, end).dump().find(" on "), std::string::npos);
+}
+
+TEST(RenderGraphModulePort, QueueTopologyDefaultsToGraphicsOnly) {
+  const auto topology = QueueTopology{};
+  EXPECT_EQ(topology.resolve(DomainFlag::Graphics), DomainFlag::Graphics);
+  EXPECT_EQ(topology.resolve(DomainFlag::Compute), DomainFlag::Graphics);
+  EXPECT_EQ(topology.resolve(DomainFlag::Transfer), DomainFlag::Graphics);
+  EXPECT_EQ(topology.family(DomainFlag::Compute), ~0_u32);
+}
+
+TEST(RenderGraphModulePort, QueueTopologyResolvesADistinctQueueToItsOwnDomain) {
+  auto topology = QueueTopology{};
+  topology.slots[queue_index(DomainFlag::Graphics)] = {.id = QueueID{0}, .family = 0};
+  topology.slots[queue_index(DomainFlag::Compute)] = {.id = QueueID{1}, .family = 2};
+  EXPECT_EQ(topology.resolve(DomainFlag::Compute), DomainFlag::Compute);
+  EXPECT_EQ(topology.family(DomainFlag::Compute), 2u);
+  EXPECT_EQ(topology.resolve(DomainFlag::Transfer), DomainFlag::Graphics);
+  EXPECT_EQ(topology.family(DomainFlag::Transfer), 0u);
+}
+
+TEST(RenderGraphModulePort, QueueTopologyResolvesASharedQueueToGraphics) {
+  auto topology = QueueTopology{};
+  topology.slots[queue_index(DomainFlag::Graphics)] = {.id = QueueID{0}, .family = 0};
+  topology.slots[queue_index(DomainFlag::Compute)] = {.id = QueueID{0}, .family = 0};
+  EXPECT_EQ(topology.resolve(DomainFlag::Compute), DomainFlag::Graphics);
+}
+
 } // namespace vir::tests

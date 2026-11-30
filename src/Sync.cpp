@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstddef>
 #include <tracy/Tracy.hpp>
 
@@ -17,9 +18,12 @@ struct ImageState {
   // the barrier that moved a read-only state here, later reads in its block widen it instead of
   // waiting again
   ValueID opened_by = ValueID::Invalid;
+  // the queues whose accesses later work waits on, more than one only where branches joined
+  DomainFlag owner = DomainFlag::None;
 
   auto is_same(this const ImageState& self, const ImageState& other) -> bool {
-    return self.layout == other.layout && self.last_access == other.last_access && self.access == other.access;
+    return self.layout == other.layout && self.last_access == other.last_access && self.access == other.access &&
+           self.owner == other.owner;
   }
 };
 
@@ -35,7 +39,19 @@ struct BufferState {
   ValueID last_access = ValueID::Invalid;
   Access access = Access::Empty;
   ValueID opened_by = ValueID::Invalid;
+  DomainFlag owner = DomainFlag::None;
 };
+
+static auto is_single(DomainFlag domains) -> bool { return std::popcount(std::to_underlying(domains)) == 1; }
+
+template <typename F>
+static auto for_each_domain(DomainFlag domains, F&& visit) -> void {
+  for (const auto domain : {DomainFlag::Graphics, DomainFlag::Compute, DomainFlag::Transfer}) {
+    if (intersects(domains, domain)) {
+      visit(domain);
+    }
+  }
+}
 
 using BufferStates = ankerl::unordered_dense::map<ValueID, BufferState>;
 
@@ -132,6 +148,8 @@ struct SyncState {
   const Module* module = nullptr;
   std::vector<Instr>* result = nullptr;
   u32* next_id = nullptr;
+  const QueueTopology* topology = nullptr;
+  DomainFlag queue = DomainFlag::Graphics;
   ImageStates images = {};
   BufferStates buffers = {};
   ValueID no_access = ValueID::Invalid;
@@ -139,18 +157,52 @@ struct SyncState {
   ankerl::unordered_dense::map<Access, ValueID> read_accesses = {};
   ankerl::unordered_dense::map<ValueID, Access> access_values = {};
   std::vector<std::tuple<Access, Access, ValueID>> emitted_memory = {};
-  option<usize> insert_at = nullopt;
+  // a batch opens with ownership releases on the queues it takes resources from, then the wait on those
+  // queues, then its own barriers, so a release is always recorded before the signal that hands it over
+  usize release_at = 0;
+  usize sync_at = 0;
+  usize insert_at = 0;
+  ValueID pending_sync = ValueID::Invalid;
+  // transient images that pass between queue families, created shared instead of transferred
+  ankerl::unordered_dense::set<ValueID> concurrent = {};
+  bool is_failed = false;
   // an export sits at the end of the frame, widening an early barrier with it would make everything after that
   // barrier wait
   bool is_exporting = false;
 
+  auto open_at(this SyncState& self, usize at) -> void {
+    self.release_at = at;
+    self.sync_at = at;
+    self.insert_at = at;
+    self.pending_sync = ValueID::Invalid;
+  }
+
   auto place(this SyncState& self, Instr instr) -> void {
-    if (self.insert_at.has_value()) {
-      self.result->insert(self.result->begin() + static_cast<std::ptrdiff_t>(*self.insert_at), std::move(instr));
-      *self.insert_at += 1;
-    } else {
-      self.result->push_back(std::move(instr));
+    self.result->insert(self.result->begin() + static_cast<std::ptrdiff_t>(self.insert_at), std::move(instr));
+    self.insert_at += 1;
+  }
+
+  auto place_release(this SyncState& self, Instr instr) -> void {
+    self.result->insert(self.result->begin() + static_cast<std::ptrdiff_t>(self.release_at), std::move(instr));
+    self.release_at += 1;
+    self.sync_at += 1;
+    self.insert_at += 1;
+  }
+
+  auto place_sync(this SyncState& self, Instr instr) -> void {
+    self.result->insert(self.result->begin() + static_cast<std::ptrdiff_t>(self.sync_at), std::move(instr));
+    self.sync_at += 1;
+    self.insert_at += 1;
+  }
+
+  auto find(this SyncState& self, ValueID id) -> Instr* {
+    for (auto it = self.result->rbegin(); it != self.result->rend(); ++it) {
+      if (it->id == id) {
+        return &*it;
+      }
     }
+
+    return nullptr;
   }
 
   auto alloc(this SyncState& self) -> ValueID {
@@ -225,6 +277,7 @@ struct SyncState {
         .new_layout = new_layout,
         .value = root,
         .range = range,
+        .domain = self.queue,
       },
     });
     return id;
@@ -241,33 +294,152 @@ struct SyncState {
     self.emitted_memory.emplace_back(from.access, to.access, id);
     self.place({
       .id = id,
-      .ir = ir::MemoryBarrier{.src_access = from.last_access, .dst_access = to.last_access},
+      .ir = ir::MemoryBarrier{.src_access = from.last_access, .dst_access = to.last_access, .domain = self.queue},
     });
     return id;
   }
 
-  // lets a barrier already in the block also make its writes visible to `access`
-  auto widen(this SyncState& self, ValueID barrier, Access access) -> void {
-    for (auto it = self.result->rbegin(); it != self.result->rend(); ++it) {
-      if (it->id != barrier) {
-        continue;
-      }
-
-      std::visit(
-        [&](auto& node) {
-          using T = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<T, ir::ImageBarrier> || std::is_same_v<T, ir::MemoryBarrier>) {
-            const auto held = self.access_values.find(node.dst_access);
-            VIR_ASSERT(held != self.access_values.end(), "a barrier waits on an access sync did not see");
-            node.dst_access = self.read_access(held->second | access);
+  // lets a barrier already in the block also make its writes visible to `access`, which only a barrier
+  // recorded on this queue can
+  auto widen(this SyncState& self, ValueID barrier, Access access) -> bool {
+    auto* held = self.find(barrier);
+    VIR_ASSERT(held != nullptr, "the barrier to widen is gone");
+    return std::visit(
+      [&](auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ImageBarrier> || std::is_same_v<T, ir::MemoryBarrier>) {
+          if (node.domain != self.queue) {
+            return false;
           }
-        },
-        it->ir
-      );
+
+          const auto waited = self.access_values.find(node.dst_access);
+          VIR_ASSERT(waited != self.access_values.end(), "a barrier waits on an access sync did not see");
+          node.dst_access = self.read_access(waited->second | access);
+          return true;
+        }
+
+        return false;
+      },
+      held->ir
+    );
+  }
+
+  auto family(this const SyncState& self, DomainFlag domain) -> u32 { return self.topology->family(domain); }
+
+  auto crosses_family(this const SyncState& self, DomainFlag others) -> bool {
+    auto is_crossing = false;
+    for_each_domain(others, [&](DomainFlag domain) { is_crossing |= self.family(domain) != self.family(self.queue); });
+    return is_crossing;
+  }
+
+  // images the graph does not create keep their sharing mode, so moving their contents between
+  // families takes an ownership transfer
+  auto is_exclusive(this const SyncState& self, ValueID root) -> bool {
+    if (const auto* image = std::get_if<ir::ConstructImage>(&self.module->get(root))) {
+      return !image->image.is_null() || std::ranges::contains(self.module->variable_ids, root);
+    }
+
+    return true;
+  }
+
+  // the batch waits on the queues `others` last used a resource on before it touches it at `access`
+  auto queue_sync(this SyncState& self, DomainFlag others, Access access) -> void {
+    if (is_valid(self.pending_sync)) {
+      auto& held = std::get<ir::QueueSync>(self.find(self.pending_sync)->ir);
+      held.src |= others;
+      held.dst_access = self.read_access(self.access_values.at(held.dst_access) | access);
       return;
     }
 
-    VIR_ASSERT(false, "the barrier to widen is gone");
+    const auto id = self.alloc();
+    self.place_sync({
+      .id = id,
+      .ir = ir::QueueSync{.src = others, .dst = self.queue, .dst_access = self.read_access(access)},
+    });
+    self.pending_sync = id;
+  }
+
+  // takes over an image range other queues used last, the queue wait orders this queue after them and makes
+  // their writes visible, so only a layout change or ownership transfer is left to record here
+  auto cross(
+    this SyncState& self,
+    ValueID root,
+    const Subresource& range,
+    const ImageState& state,
+    DomainFlag others,
+    ValueID access_id,
+    Access access,
+    VkImageLayout new_layout
+  ) -> ImageState {
+    const auto is_crossing = self.crosses_family(others);
+    const auto is_exclusive = self.is_exclusive(root);
+    const auto is_transfer = is_crossing && is_exclusive && state.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+    if (is_transfer && !is_single(others)) {
+      VIR_LOG_ERROR(
+        "%{} may be owned by any of {} where it is used on {}, the ownership transfer needs one source queue",
+        std::to_underlying(root),
+        to_string(others),
+        to_string(self.queue)
+      );
+      self.is_failed = true;
+    }
+
+    if (is_crossing && !is_exclusive) {
+      self.concurrent.insert(root);
+    }
+
+    self.queue_sync(others, access);
+    // a join can leave this queue's own accesses in the state too, which the queue wait does not order
+    const auto is_own = intersects(state.owner, self.queue);
+    auto opened_by = ValueID::Invalid;
+    if (is_transfer) {
+      self.place_release({
+        .id = self.alloc(),
+        .ir = ir::ImageBarrier{
+          .src_access = state.last_access,
+          .dst_access = self.no_access,
+          .old_layout = state.layout,
+          .new_layout = new_layout,
+          .value = root,
+          .range = range,
+          .domain = others,
+          .src_owner = others,
+          .dst_owner = self.queue,
+        },
+      });
+      opened_by = self.alloc();
+      self.place({
+        .id = opened_by,
+        .ir = ir::ImageBarrier{
+          .src_access = is_own ? self.access_id(state.access | access) : access_id,
+          .dst_access = access_id,
+          .old_layout = state.layout,
+          .new_layout = new_layout,
+          .value = root,
+          .range = range,
+          .domain = self.queue,
+          .src_owner = others,
+          .dst_owner = self.queue,
+        },
+      });
+    } else if (state.layout != new_layout || is_own) {
+      const auto source = is_own ? self.access_id(state.access | access) : access_id;
+      opened_by = self.emit_image_barrier(
+        {.layout = state.layout, .last_access = source},
+        access_id,
+        new_layout,
+        root,
+        range
+      );
+    }
+
+    return {
+      .layout = new_layout,
+      .last_access = access_id,
+      .access = access,
+      .opened_by = opened_by,
+      .owner = self.queue,
+    };
   }
 
   // a barrier in an earlier block does not cover every way into the next one
@@ -291,28 +463,48 @@ struct SyncState {
       last = it->second;
     }
 
+    // buffers are shared between families, so the queue wait alone hands one over
+    if (const auto others = difference(last.owner, self.queue); !is_empty(others)) {
+      self.queue_sync(others, access);
+      auto next = BufferState{.last_access = self.access_id(access), .access = access, .owner = self.queue};
+      if (intersects(last.owner, self.queue)) {
+        const auto held = last.access | access;
+        next.opened_by = self.emit_memory_barrier({.last_access = self.access_id(held), .access = held}, next);
+      }
+
+      self.buffers.insert_or_assign(root, next);
+      return;
+    }
+
     // reads after reads share the barrier that opened them, a write already waits on every one
     if (!writes(last.access) && !writes(access) && last.access != Access::None) {
       if (covers(last.access, access)) {
+        if (is_empty(last.owner)) {
+          self.buffers[root].owner = self.queue;
+        }
+
         return;
       }
 
       const auto merged = last.access | access;
       auto opened_by = last.opened_by;
-      if (is_valid(opened_by) && !self.is_exporting) {
-        self.widen(opened_by, access);
-      } else {
+      if (!is_valid(opened_by) || self.is_exporting || !self.widen(opened_by, access)) {
         opened_by = self.emit_memory_barrier(last, {.last_access = self.read_access(access), .access = access});
       }
 
       self.buffers.insert_or_assign(
         root,
-        BufferState{.last_access = self.read_access(merged), .access = merged, .opened_by = opened_by}
+        BufferState{
+          .last_access = self.read_access(merged),
+          .access = merged,
+          .opened_by = opened_by,
+          .owner = self.queue,
+        }
       );
       return;
     }
 
-    auto next = BufferState{.last_access = self.access_id(access), .access = access};
+    auto next = BufferState{.last_access = self.access_id(access), .access = access, .owner = self.queue};
     if (last.last_access != next.last_access) {
       if (last.access != Access::None) {
         next.opened_by = self.emit_memory_barrier(last, next);
@@ -325,7 +517,10 @@ struct SyncState {
   auto segments_of(this SyncState& self, ValueID root) -> std::vector<ImageSegment>& {
     auto it = self.images.find(root);
     if (it == self.images.end()) {
-      it = self.images.emplace(root, std::vector{ImageSegment{.state = self.undefined()}}).first;
+      // swapchain images arrive through the graphics queue, which holds the acquire wait
+      auto state = self.undefined();
+      state.owner = DomainFlag::Graphics;
+      it = self.images.emplace(root, std::vector{ImageSegment{.state = state}}).first;
     }
 
     return it->second;
@@ -357,16 +552,24 @@ struct SyncState {
       }
 
       auto& state = piece.state;
+      if (const auto others = difference(state.owner, self.queue); !is_empty(others)) {
+        state = self.cross(root, piece.range, state, others, access_id, access, new_layout);
+        continue;
+      }
+
       if (state.layout == new_layout && !writes(state.access) && !writes(access)) {
         if (covers(state.access, access)) {
+          if (is_empty(state.owner)) {
+            state.owner = self.queue;
+          }
+
           continue;
         }
 
         const auto merged = state.access | access;
         auto opened_by = state.opened_by;
-        if (is_valid(opened_by) && !self.is_exporting) {
-          self.widen(opened_by, access);
-        } else if (state.access != Access::None) {
+        const auto is_widened = is_valid(opened_by) && !self.is_exporting && self.widen(opened_by, access);
+        if (!is_widened && state.access != Access::None) {
           opened_by = self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
         }
 
@@ -375,12 +578,19 @@ struct SyncState {
           .last_access = self.read_access(merged),
           .access = merged,
           .opened_by = opened_by,
+          .owner = self.queue,
         };
         continue;
       }
 
       const auto opened_by = self.emit_image_barrier(state, access_id, new_layout, root, piece.range);
-      state = {.layout = new_layout, .last_access = access_id, .access = access, .opened_by = opened_by};
+      state = {
+        .layout = new_layout,
+        .last_access = access_id,
+        .access = access,
+        .opened_by = opened_by,
+        .owner = self.queue,
+      };
     }
 
     coalesce(pieces);
@@ -459,6 +669,25 @@ static auto join_arms(
 
   std::ranges::sort(buffers, {}, [](const auto& entry) { return std::to_underlying(entry.first); });
 
+  // an arm's state is brought into agreement on the queue that left it there
+  const auto patch_queue = [&](ValueID root, DomainFlag owner) -> DomainFlag {
+    if (is_empty(owner)) {
+      return DomainFlag::Graphics;
+    }
+
+    if (!is_single(owner)) {
+      VIR_LOG_ERROR(
+        "%{} leaves a branch with work from {} pending, which no single queue can reconcile",
+        std::to_underlying(root),
+        to_string(owner)
+      );
+      sync.is_failed = true;
+      return DomainFlag::Graphics;
+    }
+
+    return owner;
+  };
+
   // an insertion shifts everything after it, so arms are patched back to front
   const auto first_to_patch = is_join_from_arm ? 1_sz : 0_sz;
   for (auto arm_index = construct.arms.size(); arm_index > first_to_patch; arm_index--) {
@@ -490,6 +719,7 @@ static auto join_arms(
             continue;
           }
 
+          patch.queue = patch_queue(root, segment.state.owner);
           patch.emit_image_barrier(
             segment.state,
             target.state.last_access,
@@ -501,7 +731,7 @@ static auto join_arms(
       }
     }
 
-    auto emitted = std::vector<std::pair<Access, Access>>{};
+    auto emitted = std::vector<std::tuple<Access, Access, DomainFlag>>{};
     for (const auto& [root, joined] : buffers) {
       auto& target = *joined;
       auto current = BufferState{.last_access = sync.no_access, .access = Access::None};
@@ -519,14 +749,15 @@ static auto join_arms(
         continue;
       }
 
-      if (std::ranges::find(emitted, std::pair{current.access, target.access}) != emitted.end()) {
+      const auto domain = patch_queue(root, current.owner);
+      if (std::ranges::find(emitted, std::tuple{current.access, target.access, domain}) != emitted.end()) {
         continue;
       }
 
-      emitted.emplace_back(current.access, target.access);
+      emitted.emplace_back(current.access, target.access, domain);
       barriers.push_back({
         .id = patch.alloc(),
-        .ir = ir::MemoryBarrier{.src_access = current.last_access, .dst_access = target.last_access},
+        .ir = ir::MemoryBarrier{.src_access = current.last_access, .dst_access = target.last_access, .domain = domain},
       });
     }
 
@@ -535,6 +766,62 @@ static auto join_arms(
       std::make_move_iterator(barriers.begin()),
       std::make_move_iterator(barriers.end())
     );
+  }
+
+  // which way in was taken is only known when the program runs, so later work waits on every queue one used
+  const auto ways_in = [&](auto member, const auto& entry_states, ValueID root, auto visit) {
+    const auto entry = entry_states.find(root);
+    for (const auto& arm : construct.arms) {
+      if (const auto it = (arm.*member).find(root); it != (arm.*member).end()) {
+        visit(it->second);
+      } else if (entry != entry_states.end()) {
+        visit(entry->second);
+      }
+    }
+
+    if (!is_join_from_arm && entry != entry_states.end()) {
+      visit(entry->second);
+    }
+  };
+  for (auto& [root, segments] : join_images) {
+    for (auto& segment : segments) {
+      ways_in(&Construct::Arm::images, construct.entry_images, root, [&](const std::vector<ImageSegment>& held) {
+        for (const auto& other : held) {
+          if (other.range.overlaps(segment.range)) {
+            segment.state.owner |= other.state.owner;
+          }
+        }
+      });
+
+      if (is_single(segment.state.owner) || is_empty(segment.state.owner)) {
+        continue;
+      }
+
+      auto is_crossing = false;
+      for_each_domain(segment.state.owner, [&](DomainFlag domain) {
+        is_crossing |= sync.family(domain) != sync.family(DomainFlag::Graphics);
+      });
+      if (!is_crossing) {
+        continue;
+      }
+
+      if (!sync.is_exclusive(root)) {
+        sync.concurrent.insert(root);
+      } else if (segment.state.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        VIR_LOG_ERROR(
+          "%{} is owned by {} depending on the branch taken, an imported image cannot move between families there",
+          std::to_underlying(root),
+          to_string(segment.state.owner)
+        );
+        sync.is_failed = true;
+      }
+    }
+  }
+
+  for (auto& [root, state] : join_buffers) {
+    ways_in(&Construct::Arm::buffers, construct.entry_buffers, root, [&](const BufferState& held) {
+      state.owner |= held.owner;
+    });
   }
 
   // a barrier from the header runs on every way in, one from an arm does not
@@ -566,8 +853,9 @@ auto Module::sync(
   this const Module& self,
   std::vector<Instr> nodes,
   u32& next_id,
-  const ankerl::unordered_dense::map<ValueID, u32>& batches
-) -> std::vector<Instr> {
+  const ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches,
+  const QueueTopology& topology
+) -> std::expected<std::vector<Instr>, VkResult> {
   ZoneScoped;
 
   auto access_values = ankerl::unordered_dense::map<ValueID, Access>{};
@@ -688,22 +976,33 @@ auto Module::sync(
 
   auto result = std::vector<Instr>{};
   result.reserve(nodes.size() * 2);
-  auto sync = SyncState{.module = &self, .result = &result, .next_id = &next_id, .access_values = access_values};
+  auto sync = SyncState{
+    .module = &self,
+    .result = &result,
+    .next_id = &next_id,
+    .topology = &topology,
+    .access_values = access_values,
+  };
   sync.no_access = sync.emit_access(Access::None);
 
   auto constructs = std::vector<Construct>{};
-  auto current_batch = option<u32>{};
+  auto current_batch = option<ScheduledBatch>{};
   for (auto& node : nodes) {
     sync.emitted_memory.clear();
     const auto id = node.id;
     auto& ir_node = node.ir;
 
-    if (std::holds_alternative<ir::Label>(ir_node)) {
-      sync.insert_at = nullopt;
+    if (std::holds_alternative<ir::Label>(ir_node) || std::holds_alternative<ir::Return>(ir_node)) {
       current_batch = nullopt;
+      sync.queue = DomainFlag::Graphics;
     } else if (const auto it = batches.find(id); it != batches.end() && current_batch != it->second) {
-      sync.insert_at = result.size();
+      sync.open_at(result.size());
       current_batch = it->second;
+      sync.queue = it->second.queue;
+    }
+
+    if (!current_batch.has_value()) {
+      sync.open_at(result.size());
     }
 
     auto is_merge = false;
@@ -737,7 +1036,12 @@ auto Module::sync(
       sync.images.insert_or_assign(
         id,
         std::vector{ImageSegment{
-          .state = {.layout = image->initial_layout, .last_access = sync.resting_access(access), .access = access},
+          .state = {
+            .layout = image->initial_layout,
+            .last_access = sync.resting_access(access),
+            .access = access,
+            .owner = sync.is_exclusive(id) ? DomainFlag::Graphics : DomainFlag::None,
+          },
         }}
       );
     } else if (const auto* buffer = std::get_if<ir::ConstructBuffer>(&ir_node)) {
@@ -872,6 +1176,23 @@ auto Module::sync(
       }
 
       sync.is_exporting = false;
+    } else if (std::holds_alternative<ir::Return>(ir_node)) {
+      // imported images rest with the graphics family between runs
+      for (auto& [root, segments] : sync.images) {
+        if (!sync.is_exclusive(root)) {
+          continue;
+        }
+
+        for (auto& segment : segments) {
+          const auto others = difference(segment.state.owner, DomainFlag::Graphics);
+          if (is_empty(others) || segment.state.layout == VK_IMAGE_LAYOUT_UNDEFINED || !sync.crosses_family(others)) {
+            continue;
+          }
+
+          const auto& state = segment.state;
+          segment.state = sync.cross(root, segment.range, state, others, state.last_access, state.access, state.layout);
+        }
+      }
     }
 
     // an arm starts from its header's state, whose barriers run on every way into it, only a join can bring
@@ -881,6 +1202,16 @@ auto Module::sync(
     }
 
     result.push_back(std::move(node));
+  }
+
+  if (sync.is_failed) {
+    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+  }
+
+  for (auto& node : result) {
+    if (auto* image = std::get_if<ir::ConstructImage>(&node.ir); image && sync.concurrent.contains(node.id)) {
+      image->is_concurrent = true;
+    }
   }
 
   return result;

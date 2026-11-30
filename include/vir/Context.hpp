@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "vir/Access.hpp"
+#include "vir/Queue.hpp"
 #include "vir/Vulkan.hpp"
 
 typedef struct VmaAllocator_T* VmaAllocator;
@@ -91,6 +92,8 @@ struct Context {
   auto queue(this const Context& self, DomainFlag domain) -> CommandQueue*;
   auto queue(this const Context& self, QueueID id) -> CommandQueue*;
   auto queue_id(this const Context& self, DomainFlag domain) -> QueueID;
+  auto queue_for(this const Context& self, DomainFlag domain) -> CommandQueue*;
+  auto topology(this const Context& self) -> QueueTopology;
   auto has_debug_utils(this const Context& self) -> bool;
   auto has_push_descriptors(this const Context& self) -> bool;
   auto set_name(this const Context& self, VkObjectType type, u64 handle, std::string_view name) -> void;

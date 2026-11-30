@@ -65,6 +65,7 @@ auto Module::compile_all(this const Module& self, const PipelineBindings& pipeli
   }
 
   auto program = Program(std::move(*nodes), self.variables, std::move(slots));
+  program.topology = pipelines.topology;
   if (auto analyzed = analyze_descriptors(program, pipelines); !analyzed) {
     return std::unexpected(analyzed.error());
   }
@@ -99,9 +100,20 @@ auto Module::lower(this const Module& self, const PipelineBindings& pipelines, s
   }
 
   nodes = self.fold_clears(std::move(*resolved));
-  auto batches = ankerl::unordered_dense::map<ValueID, u32>{};
+  for (auto& node : nodes) {
+    if (auto* compute = std::get_if<ir::BeginCompute>(&node.ir)) {
+      compute->domain = pipelines.topology.resolve(compute->domain);
+    }
+  }
+
+  auto batches = ankerl::unordered_dense::map<ValueID, ScheduledBatch>{};
   nodes = self.schedule_passes(std::move(nodes), batches);
-  nodes = self.sync(std::move(nodes), next_id, batches);
+  auto synced = self.sync(std::move(nodes), next_id, batches, pipelines.topology);
+  if (!synced) {
+    return std::unexpected(synced.error());
+  }
+
+  nodes = std::move(*synced);
   nodes = simplify_cfg(std::move(nodes));
   nodes = globals_first(std::move(nodes));
   nodes = self.schedule_barriers(std::move(nodes));

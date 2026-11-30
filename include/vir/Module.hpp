@@ -17,6 +17,7 @@ struct PipelineBindings {
   const void* user = nullptr;
   auto (*bindings_fn)(const void* user, PipelineID pipeline) -> option<std::span<const DescriptorBinding>> = nullptr;
   auto (*bindless_set_fn)(const void* user, PipelineID pipeline) -> option<u32> = nullptr;
+  QueueTopology topology = {};
 
   // only for modules that write no descriptors
   static auto unchecked() -> PipelineBindings;
@@ -32,6 +33,13 @@ struct Count {
 
   Count(u32 count) : literal(count) {}
   Count(ValueID id) : value(id) {}
+};
+
+struct ScheduledBatch {
+  u32 index = 0;
+  DomainFlag queue = DomainFlag::Graphics;
+
+  auto operator==(const ScheduledBatch&) const -> bool = default;
 };
 
 struct ResourceAccess {
@@ -52,6 +60,11 @@ struct PassCommands {
 
   auto with_name(this auto self, std::string_view name) -> decltype(self) {
     self.module->with_name(name);
+    return self;
+  }
+
+  auto with_domain(this auto self, DomainFlag domain) -> decltype(self) {
+    self.module->with_domain(domain);
     return self;
   }
 
@@ -557,6 +570,7 @@ struct Module {
     return {{&self}};
   }
   auto with_name(this Module& self, std::string_view name) -> Module&;
+  auto with_domain(this Module& self, DomainFlag domain) -> Module&;
 
   auto push_constant_bytes(this Module& self, u32 offset, std::span<const u8> data) -> Module&;
   template <typename T>
@@ -775,11 +789,12 @@ struct Module {
     this const Module& self,
     std::vector<Instr> nodes,
     u32& next_id,
-    const ankerl::unordered_dense::map<ValueID, u32>& batches
-  ) -> std::vector<Instr>;
+    const ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches,
+    const QueueTopology& topology
+  ) -> std::expected<std::vector<Instr>, VkResult>;
   auto fold_clears(this const Module& self, std::vector<Instr> nodes) -> std::vector<Instr>;
   auto schedule_passes(
-    this const Module& self, std::vector<Instr> nodes, ankerl::unordered_dense::map<ValueID, u32>& batches
+    this const Module& self, std::vector<Instr> nodes, ankerl::unordered_dense::map<ValueID, ScheduledBatch>& batches
   ) -> std::vector<Instr>;
   auto schedule_barriers(this const Module& self, std::vector<Instr> nodes) -> std::vector<Instr>;
   auto infer_usage(this const Module& self, std::vector<Instr>& nodes) -> void;
